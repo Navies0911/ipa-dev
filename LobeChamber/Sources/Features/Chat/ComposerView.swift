@@ -67,7 +67,7 @@ struct ComposerView: View {
             }
         }
         .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.bottom, isInputFocused ? 8 : 10)
         .background(theme.bgCanvas)
         .animation(OCMotion.popup, value: shouldShowSlashPopover)
         .photosPicker(
@@ -128,7 +128,7 @@ struct ComposerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .ocSurfaceButton(cornerRadius: 10)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OCTactileButtonStyle())
 
                 Button {
                     appState.continueInCloudFromOfflineTopic()
@@ -139,7 +139,7 @@ struct ComposerView: View {
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OCTactileButtonStyle())
             }
         }
         .padding(14)
@@ -154,33 +154,13 @@ struct ComposerView: View {
             inputTierRow
             utilityTierRow
         }
-        .background(theme.bgElevated, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .ocSurfaceRaised(cornerRadius: 24)
+        .ocSurfaceRaised(cornerRadius: 24, isFocused: isInputFocused)
+        .animation(OCMotion.layout, value: isInputFocused)
         .padding(.horizontal, 12)
     }
 
     @ViewBuilder
     private var topContextStrips: some View {
-        if appState.editingMessage != nil {
-            HStack(spacing: 8) {
-                Image(systemName: "pencil")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.accentPrimary)
-                Text("正在编辑消息")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
-                Button("取消") {
-                    appState.cancelEditing()
-                }
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(theme.textMuted)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-        }
-
         if let _ = prePolishBackup {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles")
@@ -281,6 +261,8 @@ struct ComposerView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(theme.textMuted)
                     .background(theme.bgElevated, in: Circle())
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .offset(x: 4, y: -4)
@@ -320,8 +302,7 @@ struct ComposerView: View {
             .font(.system(size: 16))
             .foregroundStyle(theme.textPrimary)
             .focused($isInputFocused)
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
+            .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 6)
             .onChange(of: appState.composerText) { _, newValue in
@@ -334,20 +315,40 @@ struct ComposerView: View {
 
     // MARK: - Tier 2: Utility Row
     private var utilityTierRow: some View {
-        HStack(spacing: 6) {
+        let isRunning = appState.isCurrentChatRunning
+        let canSend = hasText || hasReadyAttachments
+        let showSteerSend = isRunning && canSend && appState.activeTopicId != nil
+
+        return HStack(spacing: 6) {
             attachMenuButton
+                .fixedSize()
             modelPickerButton
+                .layoutPriority(0)
             toolsButton
-            if hasText && !appState.isCurrentChatRunning {
+                .fixedSize()
+            visualModeButton
+                .fixedSize()
+            if hasText && !isRunning {
                 polishButton
+                    .fixedSize()
+                    .transition(.scale(scale: 0.82).combined(with: .opacity))
             }
             Spacer(minLength: 4)
             dictationButton
+                .fixedSize()
+            if showSteerSend {
+                secondaryStopButton
+                    .fixedSize()
+                    .transition(.scale(scale: 0.82).combined(with: .opacity))
+            }
             primaryActionButton
+                .fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
         .padding(.top, 2)
+        .animation(OCMotion.popup, value: hasText)
+        .animation(OCMotion.popup, value: showSteerSend)
     }
 
     private var attachMenuButton: some View {
@@ -380,22 +381,67 @@ struct ComposerView: View {
     }
 
     private var modelPickerButton: some View {
-        Button {
-            appState.isModelPickerPresented = true
+        let isLoading = appState.isLoadingModels && appState.activeModel == nil
+        let isMissing = !isLoading && appState.activeModel == nil
+
+        return Button {
+            if isMissing {
+                Task { await appState.refreshModels() }
+            } else {
+                appState.isModelPickerPresented = true
+            }
         } label: {
             HStack(spacing: 4) {
-                Text(appState.activeModel?.shortLabel ?? "模型")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
+                if isLoading {
+                    ProgressView()
+                        .scaleEffect(0.6)
+                        .frame(width: 12, height: 12)
+                    Text("加载模型…")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                } else if isMissing {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("重载模型")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                } else if let model = appState.activeModel {
+                    if model.id.lowercased().hasPrefix("group/") {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.accentPrimary)
+                    }
+                    Text(model.shortLabel)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
             }
-            .foregroundStyle(theme.textSecondary)
+            .foregroundStyle(isMissing ? theme.statusError : (isLoading ? theme.textMuted : theme.textSecondary))
             .padding(.horizontal, 10)
-            .frame(minHeight: 32)
-            .background(theme.bgTile, in: Capsule())
+            .frame(minHeight: 34)
+            .background(isMissing ? theme.statusErrorBg : theme.bgTile, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle())
+        .accessibilityLabel(isLoading ? "正在加载模型" : (isMissing ? "重新加载模型" : "切换模型"))
+    }
+
+    private var visualModeButton: some View {
+        let enabled = appState.isVisualModeEnabled
+        return Button {
+            appState.isVisualModeEnabled.toggle()
+            appState.hapticSelectionNonce &+= 1
+        } label: {
+            Image(systemName: "sparkles.rectangle.stack")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(enabled ? theme.accentPrimary : theme.textSecondary)
+                .frame(width: 34, height: 34)
+                .background(enabled ? theme.accentSoftBg : theme.bgTile, in: Circle())
+        }
+        .buttonStyle(OCTactileButtonStyle())
+        .accessibilityLabel(enabled ? "关闭可视化卡片模式" : "开启可视化卡片模式")
     }
 
     private var toolsButton: some View {
@@ -413,8 +459,8 @@ struct ComposerView: View {
             }
             .foregroundStyle(count > 0 ? theme.accentPrimary : theme.textSecondary)
             .padding(.horizontal, count > 0 ? 9 : 8)
-            .frame(minWidth: 32, minHeight: 32)
-            .background(count > 0 ? theme.selectionFill : theme.bgTile, in: Capsule())
+            .frame(minWidth: 34, minHeight: 34)
+            .background(count > 0 ? theme.accentSoftBg : theme.bgTile, in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("工具中心")
@@ -440,7 +486,7 @@ struct ComposerView: View {
                 }
             }
             .foregroundStyle(theme.textSecondary)
-            .frame(width: 32, height: 32)
+            .frame(width: 34, height: 34)
             .background(theme.bgTile, in: Circle())
         }
         .buttonStyle(.plain)
@@ -461,20 +507,40 @@ struct ComposerView: View {
                 .foregroundStyle(dictation.isRecording ? theme.statusError : theme.textSecondary)
                 .frame(width: 34, height: 34)
                 .background(dictation.isRecording ? theme.statusErrorBg : Color.clear, in: Circle())
+                .ocPulse(dictation.isRecording)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(dictation.isRecording ? "停止语音输入" : "语音输入")
+    }
+
+    private var secondaryStopButton: some View {
+        Button {
+            let key = appState.activeLiveRun?.runKey ?? appState.activeTopicId ?? appState.activeDraftKey ?? ""
+            if !key.isEmpty {
+                Task { await appState.stopRun(key: key) }
+            }
+        } label: {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(theme.textPrimary)
+                .frame(width: 34, height: 34)
+                .ocSurfaceButton(cornerRadius: 17)
+        }
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+        .accessibilityLabel("停止生成")
     }
 
     private var primaryActionButton: some View {
         let isRunning = appState.isCurrentChatRunning
         let canSend = hasText || hasReadyAttachments
         let showSteerSend = isRunning && canSend && appState.activeTopicId != nil
+        let isEnabled = isRunning || canSend
 
         return Button {
             if showSteerSend {
                 prePolishBackup = nil
                 isInputFocused = false
+                if dictation.isRecording { dictation.stop() }
                 Task { await appState.sendCurrentComposer() }
             } else if isRunning {
                 let key = appState.activeLiveRun?.runKey ?? appState.activeTopicId ?? appState.activeDraftKey ?? ""
@@ -490,15 +556,16 @@ struct ComposerView: View {
         } label: {
             Image(systemName: showSteerSend ? "arrow.up" : (isRunning ? "stop.fill" : "arrow.up"))
                 .font(.system(size: isRunning && !showSteerSend ? 12 : 14.5, weight: .bold))
-                .foregroundStyle(theme.accentPrimaryFg)
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(isEnabled ? theme.accentPrimaryFg : theme.textMuted)
                 .frame(width: 34, height: 34)
                 .background(
-                    (isRunning || canSend) ? theme.accentPrimary : theme.textSeparator,
+                    isEnabled ? theme.accentPrimary : theme.bgTileInset,
                     in: Circle()
                 )
         }
-        .buttonStyle(.plain)
-        .disabled(!isRunning && !canSend)
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+        .disabled(!isEnabled)
         .accessibilityLabel(showSteerSend ? "发送追问" : (isRunning ? "停止生成" : "发送"))
     }
 

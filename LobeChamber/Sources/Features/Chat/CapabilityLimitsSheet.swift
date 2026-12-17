@@ -45,7 +45,10 @@ struct CapabilityLimitsSheet: View {
                     HStack(spacing: 10) {
                         Button {
                             dismiss()
-                            appState.isDevicesSheetPresented = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(320))
+                                appState.isDevicesSheetPresented = true
+                            }
                         } label: {
                             Text("管理设备")
                                 .font(.system(size: 14.5, weight: .medium))
@@ -89,7 +92,7 @@ struct CapabilityLimitsSheet: View {
                 .font(.system(size: 22))
                 .foregroundStyle(device?.online == true ? theme.statusCompleted : theme.accentPrimary)
                 .frame(width: 44, height: 44)
-                .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .ocSurfaceButton(cornerRadius: 12)
             VStack(alignment: .leading, spacing: 2) {
                 Text(device?.displayName ?? "云端 · LobeHub")
                     .font(.system(size: 16, weight: .semibold))

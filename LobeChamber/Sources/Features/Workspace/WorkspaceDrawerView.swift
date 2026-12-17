@@ -38,7 +38,7 @@ struct WorkspaceDrawerView: View {
         VStack(spacing: 0) {
             headerBar
             deviceAndDirBar
-            Divider().overlay(theme.divider)
+            OCHairline()
             contentBody
         }
         .background(theme.bgSidebar.ignoresSafeArea())
@@ -57,7 +57,7 @@ struct WorkspaceDrawerView: View {
     }
 
     private var headerBar: some View {
-        MobileHeaderBar {
+        MobileHeaderBar(backgroundColor: theme.bgSidebar, centerAlignment: .center) {
             Button {
                 withAnimation(OCMotion.layout) {
                     appState.isRightDrawerOpen = false
@@ -66,7 +66,7 @@ struct WorkspaceDrawerView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -74,7 +74,9 @@ struct WorkspaceDrawerView: View {
         } center: {
             SegmentedPill(
                 options: WorkspaceTab.allCases,
-                selection: $appState.activeWorkspaceTab
+                selection: $appState.activeWorkspaceTab,
+                horizontalPadding: 8,
+                font: .system(size: 12.5, weight: .medium)
             ) { $0.title }
         } trailing: {
             Button {
@@ -83,7 +85,7 @@ struct WorkspaceDrawerView: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 15))
                     .foregroundStyle(theme.textSecondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -171,10 +173,18 @@ struct WorkspaceDrawerView: View {
                     .frame(minHeight: 30)
                     .background(theme.bgTileInset, in: Capsule())
                 }
+            } else if let device, device.online {
+                Text("未配置目录")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 28)
+                    .background(theme.bgTileInset, in: Capsule())
             }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
+        .padding(.top, 8)
         .padding(.bottom, 10)
     }
 
@@ -246,7 +256,7 @@ struct WorkspaceDrawerView: View {
                             .frame(maxWidth: .infinity, minHeight: 42)
                             .ocSurfaceButton(cornerRadius: 12)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OCTactileButtonStyle())
 
                     Button {
                         appState.continueInCloudFromOfflineTopic()
@@ -257,7 +267,7 @@ struct WorkspaceDrawerView: View {
                             .frame(maxWidth: .infinity, minHeight: 42)
                             .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OCTactileButtonStyle())
                 }
             }
             .padding(14)

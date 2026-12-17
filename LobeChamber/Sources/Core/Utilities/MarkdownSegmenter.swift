@@ -43,10 +43,275 @@ enum MarkdownSegmenter {
         pattern: "title\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
         options: [.caseInsensitive]
     )
+    private static let cjkBoldSpanRegex = try? NSRegularExpression(
+        pattern: "([\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3000-\\u303F\\uFF00-\\uFFEF])?\\*\\*([^\\*\\n]+?)\\*\\*([\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3000-\\u303F\\uFF00-\\uFFEF])?",
+        options: []
+    )
     private static let htmlTitleRegex = try? NSRegularExpression(
         pattern: "<title>([^<]{1,80})</title>",
         options: [.caseInsensitive]
     )
+
+    /// Replaces inline `\(...\)` LaTeX expressions outside fenced code blocks and inline code spans
+    /// with collision-free ASCII tokens so a Markdown parser cannot strip the backslashes first.
+    /// Does NOT touch `$` / `$$` to avoid mangling currency (`$5`, `US$10`) or template literals.
+    /// Returns the protected text and a dictionary mapping each token to its inner LaTeX expression.
+    static func protectInlineMath(_ text: String) -> (protected: String, tokens: [String: String]) {
+        guard text.contains("\\(") else { return (text, [:]) }
+
+        var tokens: [String: String] = [:]
+        var tokenIndex = 0
+        var output = ""
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var openFenceChar: Character?
+        var openFenceLen = 0
+        var plainBuf: [String] = []
+
+        func flushPlain(appendNewline: Bool) {
+            guard !plainBuf.isEmpty else { return }
+            let joined = plainBuf.joined(separator: "\n")
+            plainBuf.removeAll(keepingCapacity: true)
+            output.append(protectInlineMathOutsideFences(joined, fullSource: text, tokenIndex: &tokenIndex, tokens: &tokens))
+            if appendNewline {
+                output.append("\n")
+            }
+        }
+
+        for (lineIdx, line) in lines.enumerated() {
+            let suffix = lineIdx + 1 < lines.count ? "\n" : ""
+            if let fenceChar = openFenceChar {
+                output.append(line)
+                output.append(suffix)
+                if isFenceClose(line, char: fenceChar, minLength: openFenceLen) {
+                    openFenceChar = nil
+                    openFenceLen = 0
+                }
+            } else if let opened = parseFenceOpen(line) {
+                flushPlain(appendNewline: true)
+                openFenceChar = opened.char
+                openFenceLen = opened.length
+                output.append(line)
+                output.append(suffix)
+            } else {
+                plainBuf.append(line)
+            }
+        }
+        flushPlain(appendNewline: false)
+
+        return (output, tokens)
+    }
+
+    private static func protectInlineMathOutsideFences(
+        _ chunk: String,
+        fullSource: String,
+        tokenIndex: inout Int,
+        tokens: inout [String: String]
+    ) -> String {
+        guard chunk.contains("\\(") else { return chunk }
+        let chars = Array(chunk)
+        let count = chars.count
+        var out = ""
+        out.reserveCapacity(count)
+        var i = 0
+
+        while i < count {
+            if chars[i] == "`" {
+                var tickCount = 0
+                while i + tickCount < count && chars[i + tickCount] == "`" {
+                    tickCount += 1
+                }
+                let start = i
+                i += tickCount
+                var foundClose = false
+                while i < count {
+                    if chars[i] == "`" {
+                        var run = 0
+                        while i + run < count && chars[i + run] == "`" {
+                            run += 1
+                        }
+                        if run == tickCount {
+                            out.append(contentsOf: chars[start..<(i + run)])
+                            i += run
+                            foundClose = true
+                            break
+                        }
+                        i += run
+                    } else {
+                        i += 1
+                    }
+                }
+                if !foundClose {
+                    out.append(contentsOf: chars[start..<count])
+                    i = count
+                }
+                continue
+            }
+
+            if chars[i] == "\\" && i + 1 < count {
+                if chars[i + 1] == "\\" {
+                    out.append(chars[i])
+                    out.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if chars[i + 1] == "(" {
+                    let contentStart = i + 2
+                    var j = contentStart
+                    var closePos: Int?
+                    while j + 1 < count {
+                        if chars[j] == "\\" {
+                            if chars[j + 1] == "\\" {
+                                j += 2
+                                continue
+                            }
+                            if chars[j + 1] == ")" {
+                                closePos = j
+                                break
+                            }
+                            j += 2
+                            continue
+                        }
+                        if chars[j] == "\n" && chars[j + 1] == "\n" {
+                            break
+                        }
+                        j += 1
+                    }
+                    if let closePos {
+                        let expr = String(chars[contentStart..<closePos]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !expr.isEmpty {
+                            var token = "LCINLINEMATH\(tokenIndex)END"
+                            while fullSource.contains(token) || tokens[token] != nil {
+                                tokenIndex += 1
+                                token = "LCINLINEMATH\(tokenIndex)END"
+                            }
+                            tokenIndex += 1
+                            tokens[token] = expr
+                            out.append(token)
+                            i = closePos + 2
+                            continue
+                        }
+                    }
+                }
+            }
+
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// Inserts zero-width spaces around punctuation-flanked `**...**` spans touching CJK characters
+    /// outside fenced/inline code so CommonMark right/left-flanking rules still render bold emphasis.
+    static func normalizeCJKBoldBoundaries(_ text: String) -> String {
+        guard text.contains("**"), let regex = cjkBoldSpanRegex else { return text }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var out = ""
+        out.reserveCapacity(text.count)
+        var openFenceChar: Character?
+        var openFenceLen = 0
+
+        for (idx, line) in lines.enumerated() {
+            let suffix = idx + 1 < lines.count ? "\n" : ""
+            if let fenceChar = openFenceChar {
+                out.append(line)
+                out.append(suffix)
+                if isFenceClose(line, char: fenceChar, minLength: openFenceLen) {
+                    openFenceChar = nil
+                    openFenceLen = 0
+                }
+            } else if let opened = parseFenceOpen(line) {
+                openFenceChar = opened.char
+                openFenceLen = opened.length
+                out.append(line)
+                out.append(suffix)
+            } else {
+                out.append(normalizeCJKBoldLine(line, regex: regex))
+                out.append(suffix)
+            }
+        }
+        return out
+    }
+
+    private static func normalizeCJKBoldLine(_ line: String, regex: NSRegularExpression) -> String {
+        guard line.contains("**") else { return line }
+        let chars = Array(line)
+        let count = chars.count
+        var result = ""
+        result.reserveCapacity(count)
+        var i = 0
+        var plainStart = 0
+
+        func flushPlain(upTo end: Int) {
+            guard end > plainStart else { return }
+            let segment = String(chars[plainStart..<end])
+            let ns = segment as NSString
+            let matches = regex.matches(in: segment, options: [], range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else {
+                result.append(segment)
+                return
+            }
+            var rebuilt = ""
+            var cursor = 0
+            for m in matches {
+                rebuilt.append(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+                let leadRange = m.range(at: 1)
+                let inner = ns.substring(with: m.range(at: 2))
+                let trailRange = m.range(at: 3)
+                let lead = leadRange.location != NSNotFound ? ns.substring(with: leadRange) : ""
+                let trail = trailRange.location != NSNotFound ? ns.substring(with: trailRange) : ""
+                let firstIsPunct = inner.unicodeScalars.first.map {
+                    CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
+                } ?? false
+                let lastIsPunct = inner.unicodeScalars.last.map {
+                    CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
+                } ?? false
+                let needLeadZWSP = !lead.isEmpty && firstIsPunct
+                let needTrailZWSP = !trail.isEmpty && lastIsPunct
+                if needLeadZWSP || needTrailZWSP {
+                    rebuilt.append(lead)
+                    if needLeadZWSP { rebuilt.append("\u{200B}") }
+                    rebuilt.append("**\(inner)**")
+                    if needTrailZWSP { rebuilt.append("\u{200B}") }
+                    rebuilt.append(trail)
+                } else {
+                    rebuilt.append(ns.substring(with: m.range))
+                }
+                cursor = m.range.location + m.range.length
+            }
+            rebuilt.append(ns.substring(from: cursor))
+            result.append(rebuilt)
+        }
+
+        while i < count {
+            if chars[i] == "`" {
+                flushPlain(upTo: i)
+                var ticks = 0
+                while i + ticks < count && chars[i + ticks] == "`" {
+                    ticks += 1
+                }
+                let start = i
+                i += ticks
+                while i < count {
+                    if chars[i] == "`" {
+                        var run = 0
+                        while i + run < count && chars[i + run] == "`" {
+                            run += 1
+                        }
+                        i += run
+                        if run == ticks { break }
+                    } else {
+                        i += 1
+                    }
+                }
+                result.append(contentsOf: chars[start..<i])
+                plainStart = i
+                continue
+            }
+            i += 1
+        }
+        flushPlain(upTo: count)
+        return result
+    }
 
     static func split(_ raw: String, isStreaming: Bool) -> [MarkdownSegment] {
         guard !raw.isEmpty else { return [] }
@@ -232,7 +497,7 @@ enum MarkdownSegmenter {
             var widgetKind: VisualWidgetKind?
             if forceHTMLLangs.contains(open.language) {
                 widgetKind = .html
-            } else if open.language == "html" && isVisualHtmlBody(body, incomplete: incomplete) {
+            } else if (open.language == "html" || open.language == "htm") && isVisualHtmlBody(body, incomplete: incomplete) {
                 widgetKind = .html
             } else if open.language == "svg" && isVisualSvgBody(body, incomplete: incomplete) {
                 widgetKind = .svg
@@ -375,6 +640,11 @@ enum MarkdownSegmenter {
         guard target.count == 2, start + 1 < chars.count else { return nil }
         var i = start
         while i + 1 < chars.count {
+            if target[0] == "\\" && chars[i] == "\\" && chars[i + 1] == "\\" {
+                // Skip escaped backslash pairs (e.g. `\\]` does not close `\[...\]`)
+                i += 2
+                continue
+            }
             if chars[i] == target[0] && chars[i + 1] == target[1] {
                 return i
             }
@@ -471,7 +741,7 @@ enum MarkdownSegmenter {
             } else {
                 val = ""
             }
-            attrs[key] = val
+            attrs[key.lowercased()] = val
         }
         return attrs
     }

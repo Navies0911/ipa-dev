@@ -36,6 +36,30 @@ struct BrandMark: View {
     }
 }
 
+/// Refined rounded-square framed emblem for hero states (Sign-In, Empty Chat, Loading).
+struct BrandBadge: View {
+    @Environment(\.appTheme) private var theme
+    var size: CGFloat = 56
+    var cornerRadius: CGFloat = 18
+
+    init(size: CGFloat = 56, cornerRadius: CGFloat = 18) {
+        self.size = size
+        self.cornerRadius = cornerRadius
+    }
+
+    var body: some View {
+        BrandMark(size: size * 0.56)
+            .foregroundStyle(theme.accentPrimary)
+            .frame(width: size, height: size)
+            .background(
+                theme.accentSoftBg.opacity(0.45),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .ocSurfaceButton(cornerRadius: cornerRadius)
+            .accessibilityHidden(true)
+    }
+}
+
 private struct CenterPetalShape: Shape {
     func path(in rect: CGRect) -> Path {
         let sx = rect.width / 32.0

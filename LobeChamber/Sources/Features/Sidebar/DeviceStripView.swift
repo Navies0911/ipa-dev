@@ -31,9 +31,24 @@ struct DeviceStripView: View {
                     .font(.system(size: 13, weight: isSelected ? .medium : .regular))
             }
             .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 32)
-            .background(isSelected ? theme.selectionFill : theme.bgTile, in: Capsule())
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(theme.bgElevated)
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    Color.black.opacity(theme.isDark ? 0.52 : 0.10),
+                                    lineWidth: OCMetrics.hairline
+                                )
+                        }
+                        .shadow(color: Color.black.opacity(theme.isDark ? 0.34 : 0.06), radius: 2, x: 0, y: 1)
+                } else {
+                    Capsule().fill(theme.bgTile)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -45,18 +60,15 @@ struct DeviceStripView: View {
             appState.openWorkspace(for: device.deviceId)
         } label: {
             HStack(spacing: 6) {
-                if device.online {
-                    Circle()
-                        .fill(runningCount > 0 ? theme.statusRunning : theme.statusCompleted)
-                        .frame(width: 6, height: 6)
-                } else {
-                    Circle()
-                        .stroke(theme.textMuted, lineWidth: 1.2)
-                        .frame(width: 6, height: 6)
-                }
+                OCStatusDot(
+                    color: device.online ? (runningCount > 0 ? theme.statusRunning : theme.statusCompleted) : theme.textMuted,
+                    size: 6,
+                    isHollow: !device.online
+                )
                 Text(device.displayName)
                     .font(.system(size: 13, weight: isSelected ? .medium : .regular))
                     .lineLimit(1)
+                    .frame(maxWidth: 140, alignment: .leading)
                 if runningCount > 0 {
                     Text("\(runningCount)")
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
@@ -64,9 +76,24 @@ struct DeviceStripView: View {
                 }
             }
             .foregroundStyle(isSelected ? theme.textPrimary : (device.online ? theme.textSecondary : theme.textMuted))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 32)
-            .background(isSelected ? theme.selectionFill : theme.bgTile, in: Capsule())
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(theme.bgElevated)
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    Color.black.opacity(theme.isDark ? 0.52 : 0.10),
+                                    lineWidth: OCMetrics.hairline
+                                )
+                        }
+                        .shadow(color: Color.black.opacity(theme.isDark ? 0.34 : 0.06), radius: 2, x: 0, y: 1)
+                } else {
+                    Capsule().fill(theme.bgTile)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -78,7 +105,7 @@ struct DeviceStripView: View {
             Image(systemName: "plus")
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(theme.textMuted)
-                .frame(width: 32, height: 32)
+                .frame(width: 34, height: 34)
                 .background(theme.bgTile, in: Circle())
         }
         .buttonStyle(.plain)

@@ -515,6 +515,7 @@ actor GatewayStreamClient {
 
         var request = URLRequest(url: wsURL)
         request.timeoutInterval = 30
+        request.assumesHTTP3Capable = false
         let task = urlSession.webSocketTask(with: request)
         task.maximumMessageSize = Self.maxMessageBytes
         webSocketTask = task

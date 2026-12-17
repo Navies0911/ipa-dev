@@ -14,26 +14,26 @@ enum APIError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL:
-            return "Invalid server URL. Please enter a valid http(s) address."
+            return "服务器地址无效，请输入有效的 http(s) 地址。"
         case .notAuthenticated:
-            return "You are not signed in."
+            return "尚未登录。"
         case .unauthorized(let message):
-            return message.isEmpty ? "Session expired. Please sign in again." : message
+            return message.isEmpty ? "登录状态已过期，请重新登录。" : message
         case .httpError(let statusCode, let message):
-            return message.isEmpty ? "HTTP \(statusCode)" : "HTTP \(statusCode): \(message)"
+            return message.isEmpty ? "HTTP \(statusCode)" : "HTTP \(statusCode)：\(message)"
         case .trpcError(let code, let message):
             if let code, !code.isEmpty, !message.contains(code) {
                 return "\(message) (\(code))"
             }
-            return message.isEmpty ? "Request failed" : message
+            return message.isEmpty ? "请求失败。" : message
         case .decodingError(let message):
-            return "Failed to decode response: \(message)"
+            return "响应数据解析失败：\(message)"
         case .networkError(let message):
-            return message.isEmpty ? "Network request failed." : message
+            return message.isEmpty ? "网络请求失败，请检查网络连接。" : message
         case .offline:
-            return "No internet connection."
+            return "当前无网络连接。"
         case .preconditionFailed(let message):
-            return message.isEmpty ? "Precondition failed." : message
+            return message.isEmpty ? "前置条件未满足。" : message
         }
     }
 

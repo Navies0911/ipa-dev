@@ -11,6 +11,7 @@ struct WorkspaceChangesTab: View {
     @State private var errorMessage: String?
     @State private var presentedDiff: DiffSheetPayload?
     @State private var isLoadingDiff: Bool = false
+    @State private var loadingDiffPath: String?
 
     private struct DiffSheetPayload: Identifiable {
         let id = UUID()
@@ -83,18 +84,24 @@ struct WorkspaceChangesTab: View {
         }
         .sheet(item: $presentedDiff) { payload in
             NavigationStack {
-                DiffViewer(diffText: payload.diffText, fontSize: max(11.5, appState.settings.codeFontScale.pointSize - 1))
-                    .background(theme.codeBg.ignoresSafeArea())
-                    .navigationTitle(payload.title)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { presentedDiff = nil }
-                        }
+                DiffViewer(
+                    diffText: payload.diffText,
+                    fontSize: max(11.5, appState.settings.codeFontScale.pointSize - 1),
+                    isFramed: false
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.codeBg.ignoresSafeArea())
+                .navigationTitle(payload.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { presentedDiff = nil }
                     }
+                }
             }
             .presentationDetents([.large])
             .presentationCornerRadius(24)
+            .presentationBackground(theme.codeBg)
         }
     }
 
@@ -141,7 +148,7 @@ struct WorkspaceChangesTab: View {
                 Task { await openDiff(branchMode: false, title: "未提交变更", filterPath: nil) }
             } label: {
                 HStack(spacing: 4) {
-                    if isLoadingDiff { ProgressView().scaleEffect(0.6) }
+                    if isLoadingDiff && loadingDiffPath == nil { ProgressView().scaleEffect(0.6) }
                     Text("查看未提交 Diff")
                         .font(.system(size: 12.5, weight: .medium))
                 }
@@ -198,17 +205,23 @@ struct WorkspaceChangesTab: View {
                     }
                 }
                 Spacer(minLength: 4)
-                HStack(spacing: 4) {
-                    if file.additions > 0 {
-                        Text("+\(file.additions)")
-                            .foregroundStyle(theme.statusCompleted)
+                if loadingDiffPath == file.path {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .frame(width: 20, height: 20)
+                } else {
+                    HStack(spacing: 4) {
+                        if file.additions > 0 {
+                            Text("+\(file.additions)")
+                                .foregroundStyle(theme.statusCompleted)
+                        }
+                        if file.deletions > 0 {
+                            Text("-\(file.deletions)")
+                                .foregroundStyle(theme.statusError)
+                        }
                     }
-                    if file.deletions > 0 {
-                        Text("-\(file.deletions)")
-                            .foregroundStyle(theme.statusError)
-                    }
+                    .font(.system(size: 11.5, design: .monospaced))
                 }
-                .font(.system(size: 11.5, design: .monospaced))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -249,7 +262,11 @@ struct WorkspaceChangesTab: View {
     private func openDiff(branchMode: Bool, title: String, filterPath: String?) async {
         guard !isLoadingDiff else { return }
         isLoadingDiff = true
-        defer { isLoadingDiff = false }
+        loadingDiffPath = filterPath
+        defer {
+            isLoadingDiff = false
+            loadingDiffPath = nil
+        }
         do {
             let raw: String
             if branchMode {
@@ -258,7 +275,7 @@ struct WorkspaceChangesTab: View {
                 raw = try await appState.api.getGitWorkingTreePatches(deviceId: deviceId, path: cwd)
             }
             let finalText = filterPath.map { extractFileDiff(from: raw, path: $0) } ?? raw
-            presentedDiff = DiffSheetPayload(title: title, diffText: finalText.isEmpty ? "暂无可展示的 Diff 内容。" : finalText)
+            presentedDiff = DiffSheetPayload(title: title, diffText: finalText)
         } catch {
             appState.showToast("获取 Diff 失败：\(error.localizedDescription)", isError: true)
         }

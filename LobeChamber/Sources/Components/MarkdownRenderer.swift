@@ -12,19 +12,29 @@ struct MarkdownRenderer: View {
     var isStreaming: Bool = false
     var codeFontSize: CGFloat = 13.5
     var onExpandWidget: ((VisualWidgetKind, String, String?) -> Void)? = nil
-
-    @State private var fallbackExpandedWidget: MarkdownExpandedWidgetPayload?
+    var onSendPrompt: ((String) -> Void)? = nil
+    var onPreviewImage: ((URL, String?) -> Void)? = nil
+    var imageLoader: (@Sendable (String) async throws -> Data)? = nil
+    var serverBaseURL: String? = nil
 
     init(
         content: String,
         isStreaming: Bool = false,
         codeFontSize: CGFloat = 13.5,
-        onExpandWidget: ((VisualWidgetKind, String, String?) -> Void)? = nil
+        onExpandWidget: ((VisualWidgetKind, String, String?) -> Void)? = nil,
+        onSendPrompt: ((String) -> Void)? = nil,
+        onPreviewImage: ((URL, String?) -> Void)? = nil,
+        imageLoader: (@Sendable (String) async throws -> Data)? = nil,
+        serverBaseURL: String? = nil
     ) {
         self.content = content
         self.isStreaming = isStreaming
         self.codeFontSize = codeFontSize
         self.onExpandWidget = onExpandWidget
+        self.onSendPrompt = onSendPrompt
+        self.onPreviewImage = onPreviewImage
+        self.imageLoader = imageLoader
+        self.serverBaseURL = serverBaseURL
     }
 
     private var bodyFontSize: CGFloat {
@@ -40,10 +50,6 @@ struct MarkdownRenderer: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .sheet(item: $fallbackExpandedWidget) { payload in
-            SandboxedWebExpandedSheet(kind: payload.kind, code: payload.code, title: payload.title)
-                .environment(\.appTheme, theme)
-        }
     }
 
     @ViewBuilder
@@ -55,9 +61,11 @@ struct MarkdownRenderer: View {
                 theme: theme,
                 bodyFontSize: bodyFontSize,
                 codeFontSize: codeFontSize,
-                onPreviewHTML: { html in
-                    handleExpand(kind: .html, code: html, title: nil)
-                }
+                onExpandWidget: onExpandWidget,
+                onSendPrompt: onSendPrompt,
+                onPreviewImage: onPreviewImage,
+                imageLoader: imageLoader,
+                serverBaseURL: serverBaseURL
             )
 
         case .codeBlock(_, let language, let code, _):
@@ -65,9 +73,11 @@ struct MarkdownRenderer: View {
                 language: language,
                 code: code,
                 fontSize: codeFontSize,
-                onPreviewHTML: { raw in
-                    let isSVG = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "svg"
-                    handleExpand(kind: isSVG ? .svg : .html, code: raw, title: nil)
+                onPreviewHTML: onExpandWidget.map { handler in
+                    { raw in
+                        let isSVG = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "svg"
+                        handler(isSVG ? .svg : .html, raw, nil)
+                    }
                 }
             )
 
@@ -76,28 +86,14 @@ struct MarkdownRenderer: View {
                 kind: kind,
                 code: code,
                 title: title,
-                incomplete: incomplete || isStreaming,
-                onExpand: {
-                    handleExpand(kind: kind, code: code, title: title)
-                }
+                incomplete: incomplete,
+                onExpand: onExpandWidget.map { handler in
+                    { handler(kind, code, title) }
+                },
+                onSendPrompt: onSendPrompt
             )
         }
     }
-
-    private func handleExpand(kind: VisualWidgetKind, code: String, title: String?) {
-        if let onExpandWidget {
-            onExpandWidget(kind, code, title)
-        } else {
-            fallbackExpandedWidget = MarkdownExpandedWidgetPayload(kind: kind, code: code, title: title)
-        }
-    }
-}
-
-private struct MarkdownExpandedWidgetPayload: Identifiable {
-    let id = UUID()
-    let kind: VisualWidgetKind
-    let code: String
-    let title: String?
 }
 
 // MARK: - AST Block Rendering
@@ -107,23 +103,33 @@ private struct MarkdownDocumentView: View {
     let theme: AppTheme
     let bodyFontSize: CGFloat
     let codeFontSize: CGFloat
-    let onPreviewHTML: (String) -> Void
+    let onExpandWidget: ((VisualWidgetKind, String, String?) -> Void)?
+    let onSendPrompt: ((String) -> Void)?
+    let onPreviewImage: ((URL, String?) -> Void)?
+    let imageLoader: (@Sendable (String) async throws -> Data)?
+    let serverBaseURL: String?
 
     var body: some View {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            let document = Markdown.Document(parsing: trimmed)
+            let prepared = ProsePreprocessor.prepare(trimmed)
+            let document = Markdown.Document(parsing: prepared.markdown)
             let blocks = Array(document.children)
             VStack(alignment: .leading, spacing: OCSpacing.md) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, node in
-                    renderBlock(node, depth: 0, textColor: theme.textPrimary)
+                    renderBlock(node, depth: 0, textColor: theme.textPrimary, mathTokens: prepared.mathTokens)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func renderBlock(_ node: any Markdown.Markup, depth: Int, textColor: Color) -> AnyView {
+    private func renderBlock(
+        _ node: any Markdown.Markup,
+        depth: Int,
+        textColor: Color,
+        mathTokens: [String: String]
+    ) -> AnyView {
         if depth > 8 {
             return AnyView(
                 SwiftUI.Text(node.format())
@@ -135,10 +141,10 @@ private struct MarkdownDocumentView: View {
 
         switch node {
         case let heading as Markdown.Heading:
-            return AnyView(headingView(heading, textColor: textColor))
+            return AnyView(headingView(heading, textColor: textColor, mathTokens: mathTokens))
 
         case let paragraph as Markdown.Paragraph:
-            return AnyView(paragraphView(paragraph, textColor: textColor))
+            return AnyView(paragraphView(paragraph, textColor: textColor, mathTokens: mathTokens))
 
         case let codeBlock as Markdown.CodeBlock:
             let lang = codeBlock.language ?? ""
@@ -147,27 +153,27 @@ private struct MarkdownDocumentView: View {
                     language: lang,
                     code: codeBlock.code,
                     fontSize: codeFontSize,
-                    onPreviewHTML: onPreviewHTML
+                    onPreviewHTML: onExpandWidget.map { handler in
+                        { html in handler(.html, html, nil) }
+                    }
                 )
             )
 
         case let quote as Markdown.BlockQuote:
-            return AnyView(blockQuoteView(quote, depth: depth))
+            return AnyView(blockQuoteView(quote, depth: depth, mathTokens: mathTokens))
 
         case let unordered as Markdown.UnorderedList:
-            return AnyView(unorderedListView(unordered, depth: depth, textColor: textColor))
+            return AnyView(unorderedListView(unordered, depth: depth, textColor: textColor, mathTokens: mathTokens))
 
         case let ordered as Markdown.OrderedList:
-            return AnyView(orderedListView(ordered, depth: depth, textColor: textColor))
+            return AnyView(orderedListView(ordered, depth: depth, textColor: textColor, mathTokens: mathTokens))
 
         case let table as Markdown.Table:
-            return AnyView(tableView(table))
+            return AnyView(tableView(table, mathTokens: mathTokens))
 
         case is Markdown.ThematicBreak:
             return AnyView(
-                Rectangle()
-                    .fill(theme.divider)
-                    .frame(height: OCMetrics.hairline)
+                OCHairline()
                     .padding(.vertical, OCSpacing.xs)
             )
 
@@ -176,11 +182,12 @@ private struct MarkdownDocumentView: View {
 
         default:
             let plain = InlineAttributedBuilder.build(
-                from: node.children,
+                from: Array(node.children),
                 theme: theme,
                 baseSize: bodyFontSize,
                 baseWeight: .regular,
-                baseColor: textColor
+                baseColor: textColor,
+                mathTokens: mathTokens
             )
             if plain.characters.isEmpty {
                 return AnyView(EmptyView())
@@ -194,7 +201,7 @@ private struct MarkdownDocumentView: View {
         }
     }
 
-    private func headingView(_ heading: Markdown.Heading, textColor: Color) -> some View {
+    private func headingView(_ heading: Markdown.Heading, textColor: Color, mathTokens: [String: String]) -> some View {
         let scale = bodyFontSize / 16.0
         let size: CGFloat
         let weight: Font.Weight
@@ -207,11 +214,12 @@ private struct MarkdownDocumentView: View {
         }
 
         let attr = InlineAttributedBuilder.build(
-            from: heading.children,
+            from: Array(heading.children),
             theme: theme,
             baseSize: size,
             baseWeight: weight,
-            baseColor: textColor
+            baseColor: textColor,
+            mathTokens: mathTokens
         )
 
         return SwiftUI.Text(attr)
@@ -222,60 +230,127 @@ private struct MarkdownDocumentView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
+    private enum ParagraphRun {
+        case text(AttributedString)
+        case image(Markdown.Image)
+    }
+
     @ViewBuilder
-    private func paragraphView(_ paragraph: Markdown.Paragraph, textColor: Color) -> some View {
+    private func paragraphView(_ paragraph: Markdown.Paragraph, textColor: Color, mathTokens: [String: String]) -> some View {
         let children = Array(paragraph.children)
-        if children.count == 1, let image = children[0] as? Markdown.Image {
-            standaloneImageView(image)
-        } else {
+        let hasImage = children.contains { $0 is Markdown.Image }
+        if !hasImage {
             let attr = InlineAttributedBuilder.build(
-                from: paragraph.children,
+                from: children,
                 theme: theme,
                 baseSize: bodyFontSize,
                 baseWeight: .regular,
-                baseColor: textColor
+                baseColor: textColor,
+                mathTokens: mathTokens
             )
             SwiftUI.Text(attr)
                 .lineSpacing(OCTypography.proseLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
+        } else if children.count == 1, let image = children[0] as? Markdown.Image {
+            standaloneImageView(image)
+        } else {
+            let runs = splitParagraphRuns(children, textColor: textColor, mathTokens: mathTokens)
+            VStack(alignment: .leading, spacing: OCSpacing.sm) {
+                ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                    switch run {
+                    case .text(let attr):
+                        SwiftUI.Text(attr)
+                            .lineSpacing(OCTypography.proseLineSpacing)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    case .image(let img):
+                        standaloneImageView(img)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func splitParagraphRuns(
+        _ children: [any Markdown.Markup],
+        textColor: Color,
+        mathTokens: [String: String]
+    ) -> [ParagraphRun] {
+        var runs: [ParagraphRun] = []
+        var buffer: [any Markdown.Markup] = []
+
+        func flushBuffer() {
+            guard !buffer.isEmpty else { return }
+            let attr = InlineAttributedBuilder.build(
+                from: buffer,
+                theme: theme,
+                baseSize: bodyFontSize,
+                baseWeight: .regular,
+                baseColor: textColor,
+                mathTokens: mathTokens
+            )
+            buffer.removeAll(keepingCapacity: true)
+            let plain = String(attr.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !plain.isEmpty {
+                runs.append(.text(attr))
+            }
+        }
+
+        for child in children {
+            if let img = child as? Markdown.Image {
+                flushBuffer()
+                runs.append(.image(img))
+            } else {
+                buffer.append(child)
+            }
+        }
+        flushBuffer()
+        return runs
     }
 
     @ViewBuilder
     private func standaloneImageView(_ image: Markdown.Image) -> some View {
         let source = image.source?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let altText = image.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let label = altText.isEmpty ? (image.title ?? "Image") : altText
-
-        if let url = URL(string: source),
-           let scheme = url.scheme?.lowercased(),
-           (scheme == "https" || scheme == "http") {
-            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .empty:
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(theme.bgTile)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 160)
-                        .ocPulse(true)
-                case .success(let swiftImage):
-                    swiftImage
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxHeight: 280)
-                        .clipShape(shape)
-                case .failure:
-                    imageFallbackChip(label: label, url: url)
-                @unknown default:
-                    imageFallbackChip(label: label, url: url)
-                }
+        let label = altText.isEmpty ? (image.title ?? "图片") : altText
+        let isLoadable: Bool = {
+            if source.hasPrefix("/") && !source.hasPrefix("//") {
+                return true
             }
+            if let url = URL(string: source),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                return true
+            }
+            return false
+        }()
+
+        if isLoadable {
+            AuthenticatedImageView(
+                urlString: source,
+                loader: imageLoader,
+                maxHeight: 300,
+                fileId: extractFileId(from: source),
+                serverBaseURL: serverBaseURL,
+                title: label,
+                onTapImage: onPreviewImage
+            )
         } else {
             imageFallbackChip(label: label, url: URL(string: source))
         }
+    }
+
+    private func extractFileId(from raw: String) -> String? {
+        guard let range = raw.range(of: "/f/") else { return nil }
+        let suffix = raw[range.upperBound...]
+        let id = suffix.prefix { ch in
+            ch.isLetter || ch.isNumber || ch == "_" || ch == "-"
+        }
+        return id.isEmpty ? nil : String(id)
     }
 
     private func imageFallbackChip(label: String, url: URL?) -> some View {
@@ -300,8 +375,15 @@ private struct MarkdownDocumentView: View {
         .ocTile(cornerRadius: OCRadius.chip)
     }
 
-    private func blockQuoteView(_ quote: Markdown.BlockQuote, depth: Int) -> some View {
+    private func blockQuoteView(_ quote: Markdown.BlockQuote, depth: Int, mathTokens: [String: String]) -> some View {
         let items = Array(quote.children)
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: 2,
+            bottomLeadingRadius: 2,
+            bottomTrailingRadius: 12,
+            topTrailingRadius: 12,
+            style: .continuous
+        )
         return HStack(alignment: .top, spacing: OCSpacing.md) {
             Capsule(style: .continuous)
                 .fill(theme.accentPrimary.opacity(0.45))
@@ -309,34 +391,52 @@ private struct MarkdownDocumentView: View {
 
             VStack(alignment: .leading, spacing: OCSpacing.sm) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, child in
-                    renderBlock(child, depth: depth + 1, textColor: theme.textSecondary)
+                    renderBlock(child, depth: depth + 1, textColor: theme.textSecondary, mathTokens: mathTokens)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, OCSpacing.sm)
+        .padding(.trailing, OCSpacing.md)
+        .background(theme.bgTile.opacity(0.65), in: shape)
     }
 
-    private func unorderedListView(_ list: Markdown.UnorderedList, depth: Int, textColor: Color) -> some View {
+    private func unorderedListView(
+        _ list: Markdown.UnorderedList,
+        depth: Int,
+        textColor: Color,
+        mathTokens: [String: String]
+    ) -> some View {
         let items = Array(list.listItems)
         return VStack(alignment: .leading, spacing: OCSpacing.xs + 2) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                listItemRow(item: item, orderedNumber: nil, depth: depth, textColor: textColor)
+                listItemRow(item: item, orderedNumber: nil, depth: depth, textColor: textColor, mathTokens: mathTokens)
             }
         }
     }
 
-    private func orderedListView(_ list: Markdown.OrderedList, depth: Int, textColor: Color) -> some View {
+    private func orderedListView(
+        _ list: Markdown.OrderedList,
+        depth: Int,
+        textColor: Color,
+        mathTokens: [String: String]
+    ) -> some View {
         let items = Array(list.listItems)
         let start = Int(list.startIndex)
         return VStack(alignment: .leading, spacing: OCSpacing.xs + 2) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                listItemRow(item: item, orderedNumber: start + index, depth: depth, textColor: textColor)
+                listItemRow(item: item, orderedNumber: start + index, depth: depth, textColor: textColor, mathTokens: mathTokens)
             }
         }
     }
 
-    private func listItemRow(item: Markdown.ListItem, orderedNumber: Int?, depth: Int, textColor: Color) -> some View {
+    private func listItemRow(
+        item: Markdown.ListItem,
+        orderedNumber: Int?,
+        depth: Int,
+        textColor: Color,
+        mathTokens: [String: String]
+    ) -> some View {
         let children = Array(item.children)
         return HStack(alignment: .top, spacing: OCSpacing.sm) {
             listMarker(checkbox: item.checkbox, orderedNumber: orderedNumber, depth: depth)
@@ -344,7 +444,7 @@ private struct MarkdownDocumentView: View {
 
             VStack(alignment: .leading, spacing: OCSpacing.xs) {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                    renderBlock(child, depth: depth + 1, textColor: textColor)
+                    renderBlock(child, depth: depth + 1, textColor: textColor, mathTokens: mathTokens)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -382,7 +482,7 @@ private struct MarkdownDocumentView: View {
         }
     }
 
-    private func tableView(_ table: Markdown.Table) -> some View {
+    private func tableView(_ table: Markdown.Table, mathTokens: [String: String]) -> some View {
         let headerCells = Array(table.head.cells)
         let bodyRows = Array(table.body.rows)
         let alignments = table.columnAlignments
@@ -396,11 +496,12 @@ private struct MarkdownDocumentView: View {
                         ForEach(Array(headerCells.enumerated()), id: \.offset) { col, cell in
                             let align = columnAlignment(col < alignments.count ? alignments[col] : nil)
                             let attr = InlineAttributedBuilder.build(
-                                from: cell.children,
+                                from: Array(cell.children),
                                 theme: theme,
                                 baseSize: cellSize,
                                 baseWeight: .semibold,
-                                baseColor: theme.textPrimary
+                                baseColor: theme.textPrimary,
+                                mathTokens: mathTokens
                             )
                             SwiftUI.Text(attr)
                                 .multilineTextAlignment(align.text)
@@ -425,11 +526,12 @@ private struct MarkdownDocumentView: View {
                         ForEach(Array(cells.enumerated()), id: \.offset) { col, cell in
                             let align = columnAlignment(col < alignments.count ? alignments[col] : nil)
                             let attr = InlineAttributedBuilder.build(
-                                from: cell.children,
+                                from: Array(cell.children),
                                 theme: theme,
                                 baseSize: cellSize,
                                 baseWeight: .regular,
-                                baseColor: theme.textPrimary
+                                baseColor: theme.textPrimary,
+                                mathTokens: mathTokens
                             )
                             SwiftUI.Text(attr)
                                 .multilineTextAlignment(align.text)
@@ -463,15 +565,33 @@ private struct MarkdownDocumentView: View {
     @ViewBuilder
     private func htmlBlockView(_ raw: String) -> some View {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
         if trimmed.isEmpty || (trimmed.hasPrefix("<!--") && trimmed.hasSuffix("-->")) {
             EmptyView()
-        } else if trimmed.lowercased() == "<hr>" || trimmed.lowercased() == "<hr/>" || trimmed.lowercased() == "<hr />" {
-            Rectangle()
-                .fill(theme.divider)
-                .frame(height: OCMetrics.hairline)
+        } else if lower == "<hr>" || lower == "<hr/>" || lower == "<hr />" {
+            OCHairline()
                 .padding(.vertical, OCSpacing.xs)
-        } else if trimmed.lowercased() == "<br>" || trimmed.lowercased() == "<br/>" || trimmed.lowercased() == "<br />" {
+        } else if lower == "<br>" || lower == "<br/>" || lower == "<br />" {
             Spacer().frame(height: OCSpacing.xs)
+        } else if (lower.hasPrefix("<svg") || (lower.hasPrefix("<?xml") && lower.contains("<svg")))
+                    && lower.contains("</svg>") {
+            SandboxedWebCard(
+                kind: .svg,
+                code: trimmed,
+                title: nil,
+                incomplete: false,
+                onExpand: onExpandWidget.map { handler in { handler(.svg, trimmed, nil) } },
+                onSendPrompt: onSendPrompt
+            )
+        } else if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") {
+            SandboxedWebCard(
+                kind: .html,
+                code: trimmed,
+                title: nil,
+                incomplete: false,
+                onExpand: onExpandWidget.map { handler in { handler(.html, trimmed, nil) } },
+                onSendPrompt: onSendPrompt
+            )
         } else {
             let stripped = trimmed
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
@@ -485,6 +605,191 @@ private struct MarkdownDocumentView: View {
                     .textSelection(.enabled)
             }
         }
+    }
+}
+
+// MARK: - Pre-Parse Prose Protection (Inline LaTeX & CJK Bold Boundaries)
+
+private enum ProsePreprocessor {
+    static let tokenPrefix = "LCINLINEMATH"
+    static let tokenSuffix = "END"
+
+    static func prepare(_ source: String) -> (markdown: String, mathTokens: [String: String]) {
+        let protected = MarkdownSegmenter.protectInlineMath(source)
+        let normalized = MarkdownSegmenter.normalizeCJKBoldBoundaries(protected.protected)
+        return (normalized, protected.tokens)
+    }
+
+    private static let commandSymbols: [String: String] = [
+        "rightarrow": "→",
+        "leftarrow": "←",
+        "Rightarrow": "⇒",
+        "Leftarrow": "⇐",
+        "longrightarrow": "⟶",
+        "longleftarrow": "⟵",
+        "leftrightarrow": "↔",
+        "Leftrightarrow": "⇔",
+        "mapsto": "↦",
+        "ldots": "…",
+        "cdots": "⋯",
+        "cdot": "·",
+        "times": "×",
+        "div": "÷",
+        "approx": "≈",
+        "equiv": "≡",
+        "sim": "∼",
+        "simeq": "≃",
+        "propto": "∝",
+        "infty": "∞",
+        "partial": "∂",
+        "nabla": "∇",
+        "forall": "∀",
+        "exists": "∃",
+        "emptyset": "∅",
+        "subset": "⊂",
+        "subseteq": "⊆",
+        "supset": "⊃",
+        "supseteq": "⊇",
+        "notin": "∉",
+        "cup": "∪",
+        "cap": "∩",
+        "sum": "∑",
+        "prod": "∏",
+        "int": "∫",
+        "Lambda": "Λ",
+        "lambda": "λ",
+        "Sigma": "Σ",
+        "sigma": "σ",
+        "Omega": "Ω",
+        "omega": "ω",
+        "Delta": "Δ",
+        "delta": "δ",
+        "alpha": "α",
+        "theta": "θ",
+        "Theta": "Θ",
+        "gamma": "γ",
+        "Gamma": "Γ",
+        "beta": "β",
+        "zeta": "ζ",
+        "eta": "η",
+        "epsilon": "ε",
+        "varepsilon": "ε",
+        "varphi": "φ",
+        "iff": "⟺",
+        "leq": "≤",
+        "geq": "≥",
+        "neq": "≠",
+        "psi": "ψ",
+        "Psi": "Ψ",
+        "phi": "φ",
+        "Phi": "Φ",
+        "tau": "τ",
+        "rho": "ρ",
+        "kappa": "κ",
+        "nu": "ν",
+        "chi": "χ",
+        "le": "≤",
+        "ge": "≥",
+        "ne": "≠",
+        "pm": "±",
+        "mp": "∓",
+        "in": "∈",
+        "to": "→",
+        "pi": "π",
+        "Pi": "Π",
+        "Xi": "Ξ",
+        "xi": "ξ",
+        "mu": "μ",
+        "Re": "Re",
+        "Im": "Im",
+    ]
+
+    private static let blackboardSymbols: [String: String] = [
+        "R": "ℝ",
+        "C": "ℂ",
+        "Z": "ℤ",
+        "N": "ℕ",
+        "Q": "ℚ",
+        "H": "ℍ",
+        "E": "𝔼",
+        "P": "ℙ",
+    ]
+
+    /// Replaces common LaTeX control sequences using exact command-word boundaries
+    /// so prefixes never collide (e.g. `\left` stays `\left`, not `≤ft`).
+    static func prettifyInlineTeX(_ raw: String) -> String {
+        guard raw.contains("\\") else { return raw }
+        let scalars = Array(raw.unicodeScalars)
+        let count = scalars.count
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var i = 0
+
+        while i < count {
+            if scalars[i] == "\\", i + 1 < count, isASCIILetter(scalars[i + 1]) {
+                let start = i + 1
+                var end = start
+                while end < count && isASCIILetter(scalars[end]) {
+                    end += 1
+                }
+                let cmd = String(String.UnicodeScalarView(scalars[start..<end]))
+
+                if cmd == "mathbb", let (arg, nextIdx) = consumeSingleArg(scalars, from: end),
+                   let mapped = blackboardSymbols[arg] {
+                    out.append(mapped)
+                    i = nextIdx
+                    continue
+                }
+                if cmd == "operatorname", let (arg, nextIdx) = consumeBracedArg(scalars, from: end) {
+                    out.append(arg)
+                    i = nextIdx
+                    continue
+                }
+                if cmd == "left" || cmd == "right" {
+                    // Drop pure sizing prefixes before delimiters when followed by a delimiter scalar.
+                    i = end
+                    continue
+                }
+                if let mapped = commandSymbols[cmd] {
+                    out.append(mapped)
+                    i = end
+                    continue
+                }
+                out.append(String(String.UnicodeScalarView(scalars[i..<end])))
+                i = end
+                continue
+            }
+            out.unicodeScalars.append(scalars[i])
+            i += 1
+        }
+        return out
+    }
+
+    private static func isASCIILetter(_ s: UnicodeScalar) -> Bool {
+        (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122)
+    }
+
+    private static func consumeBracedArg(_ scalars: [UnicodeScalar], from index: Int) -> (String, Int)? {
+        var i = index
+        while i < scalars.count && scalars[i] == " " { i += 1 }
+        guard i < scalars.count && scalars[i] == "{" else { return nil }
+        let start = i + 1
+        var end = start
+        while end < scalars.count && scalars[end] != "}" && scalars[end] != "{" && scalars[end] != "\\" {
+            end += 1
+        }
+        guard end < scalars.count && scalars[end] == "}" else { return nil }
+        return (String(String.UnicodeScalarView(scalars[start..<end])), end + 1)
+    }
+
+    private static func consumeSingleArg(_ scalars: [UnicodeScalar], from index: Int) -> (String, Int)? {
+        if let braced = consumeBracedArg(scalars, from: index) {
+            return braced
+        }
+        var i = index
+        while i < scalars.count && scalars[i] == " " { i += 1 }
+        guard i < scalars.count && isASCIILetter(scalars[i]) else { return nil }
+        return (String(scalars[i]), i + 1)
     }
 }
 
@@ -519,16 +824,17 @@ private enum InlineAttributedBuilder {
     }
 
     static func build(
-        from children: Markdown.MarkupChildren,
+        from children: [any Markdown.Markup],
         theme: AppTheme,
         baseSize: CGFloat,
         baseWeight: Font.Weight,
-        baseColor: Color
+        baseColor: Color,
+        mathTokens: [String: String] = [:]
     ) -> AttributedString {
         var result = AttributedString()
         let style = InlineStyle(size: baseSize, weight: baseWeight, color: baseColor)
         for child in children {
-            append(child, style: style, theme: theme, into: &result)
+            append(child, style: style, theme: theme, mathTokens: mathTokens, into: &result)
         }
         return result
     }
@@ -537,11 +843,12 @@ private enum InlineAttributedBuilder {
         _ node: any Markdown.Markup,
         style: InlineStyle,
         theme: AppTheme,
+        mathTokens: [String: String],
         into out: inout AttributedString
     ) {
         switch node {
         case let text as Markdown.Text:
-            appendStyledText(text.string, style: style, theme: theme, into: &out)
+            appendStyledText(text.string, style: style, theme: theme, mathTokens: mathTokens, into: &out)
 
         case let code as Markdown.InlineCode:
             var c = AttributeContainer()
@@ -556,18 +863,18 @@ private enum InlineAttributedBuilder {
         case let strong as Markdown.Strong:
             var next = style
             next.isBold = true
-            for child in strong.children { append(child, style: next, theme: theme, into: &out) }
+            for child in strong.children { append(child, style: next, theme: theme, mathTokens: mathTokens, into: &out) }
 
         case let emphasis as Markdown.Emphasis:
             var next = style
             next.isItalic = true
-            for child in emphasis.children { append(child, style: next, theme: theme, into: &out) }
+            for child in emphasis.children { append(child, style: next, theme: theme, mathTokens: mathTokens, into: &out) }
 
         case let strike as Markdown.Strikethrough:
             var next = style
             next.isStrikethrough = true
             next.color = theme.textMuted
-            for child in strike.children { append(child, style: next, theme: theme, into: &out) }
+            for child in strike.children { append(child, style: next, theme: theme, mathTokens: mathTokens, into: &out) }
 
         case let link as Markdown.Link:
             var next = style
@@ -581,12 +888,12 @@ private enum InlineAttributedBuilder {
             if link.childCount == 0, let dest = link.destination {
                 out.append(AttributedString(dest, attributes: next.container()))
             } else {
-                for child in link.children { append(child, style: next, theme: theme, into: &out) }
+                for child in link.children { append(child, style: next, theme: theme, mathTokens: mathTokens, into: &out) }
             }
 
         case let image as Markdown.Image:
             let alt = image.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = alt.isEmpty ? "[image]" : "[\(alt)]"
+            let label = alt.isEmpty ? "[图片]" : "[\(alt)]"
             var next = style
             next.color = theme.link
             if let src = image.source, let url = URL(string: src),
@@ -608,42 +915,59 @@ private enum InlineAttributedBuilder {
             }
 
         default:
-            for child in node.children { append(child, style: style, theme: theme, into: &out) }
+            for child in node.children { append(child, style: style, theme: theme, mathTokens: mathTokens, into: &out) }
         }
     }
 
-    /// Styles explicit `\(...\)` inline LaTeX spans with italic serif typography without touching currency `$`.
+    /// Restores pre-protected `\(...\)` inline LaTeX tokens (`LCINLINEMATH<n>END`) with crisp italic serif typography.
     private static func appendStyledText(
         _ string: String,
         style: InlineStyle,
         theme: AppTheme,
+        mathTokens: [String: String],
         into out: inout AttributedString
     ) {
-        guard string.contains("\\(") && string.contains("\\)") else {
+        let prefix = ProsePreprocessor.tokenPrefix
+        let suffix = ProsePreprocessor.tokenSuffix
+        guard !mathTokens.isEmpty, string.contains(prefix) else {
             out.append(AttributedString(string, attributes: style.container()))
             return
         }
 
         var cursor = string.startIndex
         while cursor < string.endIndex {
-            guard let open = string.range(of: "\\(", range: cursor..<string.endIndex),
-                  let close = string.range(of: "\\)", range: open.upperBound..<string.endIndex) else {
+            guard let prefixRange = string.range(of: prefix, range: cursor..<string.endIndex) else {
                 out.append(AttributedString(String(string[cursor...]), attributes: style.container()))
                 break
             }
 
-            if open.lowerBound > cursor {
-                out.append(AttributedString(String(string[cursor..<open.lowerBound]), attributes: style.container()))
+            if prefixRange.lowerBound > cursor {
+                out.append(AttributedString(String(string[cursor..<prefixRange.lowerBound]), attributes: style.container()))
             }
 
-            let expr = String(string[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespaces)
-            var mathAttrs = AttributeContainer()
-            mathAttrs.swiftUI.font = Font.system(size: style.size, weight: .regular, design: .serif).italic()
-            mathAttrs.swiftUI.foregroundColor = style.color
-            mathAttrs.swiftUI.backgroundColor = theme.inlineCodeBg.opacity(0.45)
-            out.append(AttributedString(expr.isEmpty ? "\\(\\)" : expr, attributes: mathAttrs))
+            var digitEnd = prefixRange.upperBound
+            while digitEnd < string.endIndex, string[digitEnd].isASCII, string[digitEnd].isNumber {
+                digitEnd = string.index(after: digitEnd)
+            }
 
-            cursor = close.upperBound
+            if digitEnd > prefixRange.upperBound,
+               string[digitEnd...].hasPrefix(suffix),
+               let afterClose = string.index(digitEnd, offsetBy: suffix.count, limitedBy: string.endIndex) {
+                let token = String(string[prefixRange.lowerBound..<afterClose])
+                if let expr = mathTokens[token] {
+                    let display = ProsePreprocessor.prettifyInlineTeX(expr)
+                    var mathAttrs = AttributeContainer()
+                    mathAttrs.swiftUI.font = Font.system(size: style.size, weight: .regular, design: .serif).italic()
+                    mathAttrs.swiftUI.foregroundColor = style.color
+                    mathAttrs.swiftUI.backgroundColor = theme.inlineCodeBg.opacity(0.45)
+                    out.append(AttributedString(" \(display) ", attributes: mathAttrs))
+                    cursor = afterClose
+                    continue
+                }
+            }
+
+            out.append(AttributedString(prefix, attributes: style.container()))
+            cursor = prefixRange.upperBound
         }
     }
 }

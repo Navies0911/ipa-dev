@@ -58,10 +58,11 @@ struct AuthService: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 15
 
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(request, isIdempotent: true, label: "/api/auth/ok")
         guard let http = response as? HTTPURLResponse else { return false }
         guard (200..<300).contains(http.statusCode) else { return false }
         if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
@@ -81,13 +82,14 @@ struct AuthService: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let cookieHeader = await sessionStore.cookieHeader(for: url) {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
 
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(request, isIdempotent: true, label: "/api/auth/get-session")
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Invalid HTTP response")
         }
@@ -128,12 +130,13 @@ struct AuthService: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(request, isIdempotent: false, label: "/api/auth/sign-in/email")
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Invalid HTTP response")
         }
@@ -148,6 +151,8 @@ struct AuthService: Sendable {
 
         let headers = stringHeaders(from: http)
         let cookies = SessionStore.parseSetCookieHeaders(headers, for: url)
+        let now = Date()
+        let activeCookies = cookies.filter { !$0.value.isEmpty && ($0.expiresDate.map { $0 > now } ?? true) }
 
         var parsedUser: AuthUser?
         if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
@@ -158,13 +163,17 @@ struct AuthService: Sendable {
 
         try await sessionStore.saveSession(serverURL: base, cookies: cookies, user: parsedUser)
 
-        if let parsedUser {
+        if !activeCookies.isEmpty, let parsedUser {
             return parsedUser
         }
         if let verified = try await getSession() {
-            return verified
+            let hasStoredCookie = (await sessionStore.cookieHeader(for: url))?.isEmpty == false
+            if hasStoredCookie || !activeCookies.isEmpty {
+                return verified
+            }
         }
-        throw APIError.unauthorized("Signed in, but failed to retrieve session user.")
+        try? await sessionStore.clear()
+        throw APIError.unauthorized("登录响应未包含有效的会话凭据，请重试或改用网页登录。")
     }
 
     func importWebCookies(serverURL: String, cookies: [HTTPCookie]) async throws -> AuthUser {
@@ -201,6 +210,7 @@ struct AuthService: Sendable {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.httpShouldHandleCookies = false
+            request.assumesHTTP3Capable = false
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data("{}".utf8)
             if let cookieHeader = await sessionStore.cookieHeader(for: url) {
@@ -213,17 +223,14 @@ struct AuthService: Sendable {
 
     // MARK: - Helpers
 
-    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        do {
-            return try await urlSession.data(for: request)
-        } catch let urlError as URLError {
-            if urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost || urlError.code == .dataNotAllowed {
-                throw APIError.offline
-            }
-            throw APIError.networkError(urlError.localizedDescription)
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
-        }
+    private func perform(_ request: URLRequest, isIdempotent: Bool, label: String) async throws -> (Data, URLResponse) {
+        try await TRPCClient.performData(
+            request,
+            using: urlSession,
+            isIdempotent: isIdempotent,
+            category: "auth",
+            label: label
+        )
     }
 
     private func mergeResponseCookies(from response: HTTPURLResponse) async {

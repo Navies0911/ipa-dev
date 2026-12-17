@@ -12,22 +12,24 @@ struct DevicesSheetView: View {
 
     var body: some View {
         List {
-                Section("设备列表") {
-                    if appState.devices.isEmpty {
-                        ContentUnavailableView(
-                            "暂无已注册设备",
-                            systemImage: "desktopcomputer",
-                            description: Text("在电脑上运行 LobeHub Desktop 或 @lobehub/cli 后将自动出现在这里")
-                        )
-                        .listRowBackground(Color.clear)
-                    } else {
-                        ForEach(appState.devices) { device in
-                            deviceRow(device)
-                        }
+            Section("设备列表") {
+                if appState.devices.isEmpty {
+                    ContentUnavailableView(
+                        "暂无已注册设备",
+                        systemImage: "desktopcomputer",
+                        description: Text("在电脑上运行 LobeHub Desktop 或 @lobehub/cli 后将自动出现在这里")
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(appState.devices) { device in
+                        deviceRow(device)
+                            .listRowBackground(theme.bgElevated)
+                            .listRowSeparatorTint(theme.divider)
                     }
                 }
+            }
 
-                Section("连接指南") {
+            Section("连接指南") {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("通过官方 CLI 启动设备代理")
                             .font(.system(size: 14, weight: .medium))
@@ -69,7 +71,11 @@ struct DevicesSheetView: View {
                             .lineLimit(2)
                     }
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
             }
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
             .refreshable {
                 await appState.refreshDevicesAndStatus()
             }

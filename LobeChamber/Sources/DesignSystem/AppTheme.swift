@@ -24,6 +24,24 @@ struct AppTheme: Sendable, Equatable {
     let codeBg, diffAddedBg, diffRemovedBg: Color
     let syntaxComment, syntaxKeyword, syntaxString, syntaxNumber, syntaxFunction, syntaxType, syntaxVariable, syntaxOperator: Color
 
+    // Semantic accent & ambient tokens (computed; preserves memberwise init & Equatable)
+    var accentSoftBg: Color {
+        accentPrimary.opacity(isDark ? 0.16 : 0.10)
+    }
+
+    var accentBorder: Color {
+        accentPrimary.opacity(isDark ? 0.42 : 0.34)
+    }
+
+    var ambientGlow: RadialGradient {
+        RadialGradient(
+            colors: [accentPrimary.opacity(isDark ? 0.13 : 0.075), .clear],
+            center: UnitPoint(x: 0.5, y: 0.14),
+            startRadius: 10,
+            endRadius: 340
+        )
+    }
+
     static func resolve(preset: ThemePreset, colorScheme: ColorScheme) -> AppTheme {
         let dark = (colorScheme == .dark)
         switch (preset, dark) {
@@ -109,7 +127,7 @@ private extension AppTheme {
         statusAttentionBg: Color(hex: "#D18A1C", opacity: 0.15),
         statusCompletedBg: Color(hex: "#74AE4E", opacity: 0.15),
         statusErrorBg: Color(hex: "#DE5D4C", opacity: 0.15),
-        codeBg: Color(hex: "#100E0D"),
+        codeBg: Color(hex: "#0B0A09"),
         diffAddedBg: Color(hex: "#4D934E", opacity: 0.18),
         diffRemovedBg: Color(hex: "#E0605C", opacity: 0.18),
         syntaxComment: Color(hex: "#7D917D"),
@@ -193,7 +211,7 @@ private extension AppTheme {
         statusAttentionBg: Color(hex: "#D18A1C", opacity: 0.15),
         statusCompletedBg: Color(hex: "#74AE4E", opacity: 0.15),
         statusErrorBg: Color(hex: "#DE5D4C", opacity: 0.15),
-        codeBg: Color(hex: "#0F1218"),
+        codeBg: Color(hex: "#0B0D12"),
         diffAddedBg: Color(hex: "#4D934E", opacity: 0.18),
         diffRemovedBg: Color(hex: "#E0605C", opacity: 0.18),
         syntaxComment: Color(hex: "#7D917D"),
@@ -213,9 +231,18 @@ struct OCWebPalette: Sendable, Equatable {
     let bgCanvas: String
     let bgTile: String
     let bgElevated: String
+    let bgCard: String
+    let bgSubtle: String
+    let bgPill: String
+    let border: String
+    let borderStrong: String
     let textPrimary: String
+    let textSecondary: String
     let textMuted: String
     let accent: String
+    let accentSoft: String
+    let accentBlue: String
+    let accentBlueSoft: String
     let link: String
     let divider: String
     let codeBg: String
@@ -226,27 +253,87 @@ extension AppTheme {
         switch (preset, isDark) {
         case (.porcelain, false):
             return OCWebPalette(
-                bgCanvas: "#FCFBF8", bgTile: "#F2F0EB", bgElevated: "#FFFFFF",
-                textPrimary: "#22211D", textMuted: "#66645C", accent: "#B55017",
-                link: "#236B8E", divider: "#E4E0D8", codeBg: "#F8F7F4"
+                bgCanvas: "#FCFBF8",
+                bgTile: "#F2F0EB",
+                bgElevated: "#FFFFFF",
+                bgCard: "#FFFFFF",
+                bgSubtle: "#F4F3EF",
+                bgPill: "#EAE7E0",
+                border: "rgba(34, 33, 29, 0.10)",
+                borderStrong: "rgba(34, 33, 29, 0.18)",
+                textPrimary: "#22211D",
+                textSecondary: "#4D4B45",
+                textMuted: "#66645C",
+                accent: "#B55017",
+                accentSoft: "rgba(181, 80, 23, 0.12)",
+                accentBlue: "#2563EB",
+                accentBlueSoft: "rgba(37, 99, 235, 0.10)",
+                link: "#236B8E",
+                divider: "#E4E0D8",
+                codeBg: "#F8F7F4"
             )
         case (.porcelain, true):
             return OCWebPalette(
-                bgCanvas: "#11100F", bgTile: "#181615", bgElevated: "#1B1918",
-                textPrimary: "#ECE8DE", textMuted: "#989489", accent: "#DE7E49",
-                link: "#66A8C4", divider: "#262422", codeBg: "#100E0D"
+                bgCanvas: "#11100F",
+                bgTile: "#181615",
+                bgElevated: "#1B1918",
+                bgCard: "#1B1918",
+                bgSubtle: "#161413",
+                bgPill: "#23211F",
+                border: "rgba(255, 255, 255, 0.10)",
+                borderStrong: "rgba(255, 255, 255, 0.18)",
+                textPrimary: "#ECE8DE",
+                textSecondary: "#B8B3A7",
+                textMuted: "#989489",
+                accent: "#DE7E49",
+                accentSoft: "rgba(222, 126, 73, 0.16)",
+                accentBlue: "#60A5FA",
+                accentBlueSoft: "rgba(96, 165, 250, 0.14)",
+                link: "#66A8C4",
+                divider: "#262422",
+                codeBg: "#0B0A09"
             )
         case (.studio, false):
             return OCWebPalette(
-                bgCanvas: "#FCFCFD", bgTile: "#F1F3F7", bgElevated: "#FFFFFF",
-                textPrimary: "#1F242D", textMuted: "#5B6678", accent: "#2563EB",
-                link: "#2563EB", divider: "#E1E5ED", codeBg: "#F6F7FA"
+                bgCanvas: "#FCFCFD",
+                bgTile: "#F1F3F7",
+                bgElevated: "#FFFFFF",
+                bgCard: "#FFFFFF",
+                bgSubtle: "#F4F5F8",
+                bgPill: "#E8EBF1",
+                border: "rgba(24, 24, 27, 0.085)",
+                borderStrong: "rgba(24, 24, 27, 0.16)",
+                textPrimary: "#1F242D",
+                textSecondary: "#4B5563",
+                textMuted: "#5B6678",
+                accent: "#2563EB",
+                accentSoft: "rgba(37, 99, 235, 0.10)",
+                accentBlue: "#2563EB",
+                accentBlueSoft: "rgba(37, 99, 235, 0.10)",
+                link: "#2563EB",
+                divider: "#E1E5ED",
+                codeBg: "#F6F7FA"
             )
         case (.studio, true):
             return OCWebPalette(
-                bgCanvas: "#13161C", bgTile: "#181C24", bgElevated: "#1B1F27",
-                textPrimary: "#E2E6EE", textMuted: "#909BAC", accent: "#60A5FA",
-                link: "#60A5FA", divider: "#252B36", codeBg: "#0F1218"
+                bgCanvas: "#13161C",
+                bgTile: "#181C24",
+                bgElevated: "#1B1F27",
+                bgCard: "#1B1F27",
+                bgSubtle: "#161920",
+                bgPill: "#222733",
+                border: "rgba(255, 255, 255, 0.095)",
+                borderStrong: "rgba(255, 255, 255, 0.18)",
+                textPrimary: "#E2E6EE",
+                textSecondary: "#A4ADBC",
+                textMuted: "#909BAC",
+                accent: "#60A5FA",
+                accentSoft: "rgba(96, 165, 250, 0.14)",
+                accentBlue: "#60A5FA",
+                accentBlueSoft: "rgba(96, 165, 250, 0.14)",
+                link: "#60A5FA",
+                divider: "#252B36",
+                codeBg: "#0B0D12"
             )
         }
     }

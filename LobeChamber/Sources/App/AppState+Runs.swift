@@ -60,55 +60,69 @@ extension AppState {
             return
         }
 
+        // Verify or lazy-fetch agentId BEFORE clearing composerText & attachments!
+        var resolvedAgentId = activeTopic?.agentId
+            ?? (activeAgentId.isEmpty ? (agents.first(where: { $0.slug == "inbox" })?.id ?? agents.first?.id ?? "") : activeAgentId)
+        if resolvedAgentId.isEmpty {
+            _ = await fetchAndApplyAgents()
+            resolvedAgentId = activeTopic?.agentId
+                ?? (activeAgentId.isEmpty ? (agents.first(where: { $0.slug == "inbox" })?.id ?? agents.first?.id ?? "") : activeAgentId)
+        }
+        guard !resolvedAgentId.isEmpty else {
+            hapticErrorNonce &+= 1
+            showToast("助手尚未就绪，请检查网络或重试加载", isError: true)
+            return
+        }
+
         let fileIds = readyAttachmentIds()
+        let attachmentsSnapshot = pendingAttachments
         let hints = oneShotToolHints
-        let editing = editingMessage
+        let useVisualMode = isVisualModeEnabled
+        let finalPrompt = (useVisualMode && !raw.isEmpty)
+            ? "\(raw)\n\n\(AutoToolRouter.visualModeSystemHint)"
+            : raw
 
         composerText = ""
         pendingAttachments = []
         oneShotToolHints = []
-        editingMessage = nil
+        isVisualModeEnabled = false
         hapticSendNonce &+= 1
-
-        if let editing, let tid = activeTopicId {
-            let agentId = activeTopic?.agentId ?? activeAgentId
-            do {
-                try await api.updateMessage(id: editing.messageId, content: raw, agentId: agentId, topicId: tid)
-                await startAgentRun(
-                    prompt: raw,
-                    topicId: tid,
-                    fileIds: fileIds,
-                    toolHints: hints,
-                    parentMessageId: editing.messageId,
-                    steer: false
-                )
-            } catch {
-                showToast("更新消息失败：\(error.localizedDescription)", isError: true)
-            }
-            return
-        }
 
         let isSteer = isCurrentChatRunning && activeTopicId != nil
         await startAgentRun(
-            prompt: raw,
+            prompt: finalPrompt,
+            displayPrompt: raw,
             topicId: activeTopicId,
             fileIds: fileIds,
             toolHints: hints,
             parentMessageId: nil,
-            steer: isSteer
+            steer: isSteer,
+            restoreDraftOnFailure: (raw, attachmentsSnapshot)
         )
     }
 
     func regenerateTurn(_ turn: NormalizedTurn) async {
         guard let tid = activeTopicId else { return }
+        guard !isCurrentChatRunning else { return }
         guard let userTurn = findPrecedingUserTurn(before: turn) else {
             showToast("未找到对应的用户提问", isError: true)
             return
         }
+        let agentId = activeTopic?.agentId ?? activeAgentId
+        let preservedIds = preservedAttachmentIds(forMessageId: userTurn.id, inTopicId: tid)
+        let nextBranchIdx = preparePendingBranch(forUserMessageId: userTurn.id, topicId: tid)
+        if !agentId.isEmpty {
+            try? await api.updateMessageMetadata(
+                id: userTurn.id,
+                value: ["activeBranchIndex": .int(nextBranchIdx)],
+                agentId: agentId,
+                topicId: tid
+            )
+        }
         await startAgentRun(
             prompt: userTurn.content,
             topicId: tid,
-            fileIds: [],
+            fileIds: preservedIds,
             toolHints: [],
             parentMessageId: userTurn.id,
             steer: false
@@ -156,18 +170,110 @@ extension AppState {
         hapticSelectionNonce &+= 1
     }
 
-    func startEditingTurn(_ turn: NormalizedTurn) {
-        editingMessage = EditingMessageState(
-            messageId: turn.id,
-            originalContent: turn.content,
-            parentId: turn.parentId
+    func beginEditingMessage(id: String, content: String) {
+        guard !isCurrentChatRunning, !isActiveTopicBoundToOfflineDevice else { return }
+        guard !id.hasPrefix("local-") else { return }
+        editingMessageId = id
+        editingText = content
+        editError = nil
+        isSavingEdit = false
+    }
+
+    func cancelEditingMessage() {
+        editingMessageId = nil
+        editingText = ""
+        editError = nil
+        isSavingEdit = false
+    }
+
+    func saveEditedMessage(onlySave: Bool) async {
+        guard !isSavingEdit, !isCurrentChatRunning else { return }
+        guard let msgId = editingMessageId, let tid = activeTopicId else { return }
+        let trimmed = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            editError = "消息内容不能为空"
+            return
+        }
+
+        let agentId = activeTopic?.agentId ?? activeAgentId
+        guard !agentId.isEmpty else {
+            editError = "助手尚未就绪，请稍后重试"
+            return
+        }
+
+        let backup = messagesByTopic[tid] ?? []
+        let preservedIds = preservedAttachmentIds(forMessageId: msgId, inTopicId: tid)
+        isSavingEdit = true
+        editError = nil
+
+        // Update in memory immediately for instant feedback
+        var updated = backup
+        if let idx = updated.firstIndex(where: { $0.id == msgId }) {
+            updated[idx].content = trimmed
+            updated[idx].updatedAt = Date()
+            storeMessagesInMemory(updated, forTopicId: tid)
+        }
+
+        do {
+            try await api.updateMessage(
+                id: msgId,
+                content: trimmed,
+                agentId: agentId,
+                topicId: tid,
+                clearEditorData: true
+            )
+            persistMessages(messagesByTopic[tid] ?? updated, forTopicId: tid)
+        } catch let err as APIError where err.isUnauthorized {
+            storeMessagesInMemory(backup, forTopicId: tid)
+            isSavingEdit = false
+            handleUnauthorized(err)
+            return
+        } catch {
+            storeMessagesInMemory(backup, forTopicId: tid)
+            isSavingEdit = false
+            editError = SignInErrorFormatter.describe(error: error)
+            hapticErrorNonce &+= 1
+            return
+        }
+
+        if onlySave {
+            cancelEditingMessage()
+            hapticSuccessNonce &+= 1
+            showToast("已保存修改")
+            return
+        }
+
+        // 保存并重新发送: advance activeBranchIndex, hide old reply while streaming, sync model if changed
+        let nextBranchIdx = preparePendingBranch(forUserMessageId: msgId, topicId: tid)
+        try? await api.updateMessageMetadata(
+            id: msgId,
+            value: ["activeBranchIndex": .int(nextBranchIdx)],
+            agentId: agentId,
+            topicId: tid
         )
-        composerText = turn.content
+        if let model = activeModel,
+           (activeTopic?.model != model.id || activeTopic?.provider != model.providerId) {
+            try? await api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
+        }
+        cancelEditingMessage()
+        hapticSendNonce &+= 1
+        await startAgentRun(
+            prompt: trimmed,
+            topicId: tid,
+            fileIds: preservedIds,
+            toolHints: [],
+            parentMessageId: msgId,
+            steer: false
+        )
+    }
+
+    // Legacy wrappers kept in case any call site still uses them
+    func startEditingTurn(_ turn: NormalizedTurn) {
+        beginEditingMessage(id: turn.id, content: turn.content)
     }
 
     func cancelEditing() {
-        editingMessage = nil
-        composerText = ""
+        cancelEditingMessage()
     }
 
     // MARK: - Dispatch Remote Device Task
@@ -192,6 +298,7 @@ extension AppState {
     // MARK: - Core Concurrent RunPool Manager
     func startAgentRun(
         prompt: String,
+        displayPrompt: String? = nil,
         topicId: String?,
         fileIds: [String],
         toolHints: [String],
@@ -199,18 +306,29 @@ extension AppState {
         steer: Bool,
         overrideDeviceId: String? = nil,
         overrideProjectId: String? = nil,
-        requireDevice: Bool = false
+        requireDevice: Bool = false,
+        restoreDraftOnFailure: (String, [PendingAttachment])? = nil
     ) async {
-        let agentId = (topicId.flatMap { tid in topics.first(where: { $0.id == tid })?.agentId })
-            ?? (activeAgentId.isEmpty ? (agents.first?.id ?? "") : activeAgentId)
+        let visiblePrompt = displayPrompt ?? prompt
+        var agentId = (topicId.flatMap { tid in topics.first(where: { $0.id == tid })?.agentId })
+            ?? (activeAgentId.isEmpty ? (agents.first(where: { $0.slug == "inbox" })?.id ?? agents.first?.id ?? "") : activeAgentId)
+        if agentId.isEmpty {
+            _ = await fetchAndApplyAgents()
+            agentId = (topicId.flatMap { tid in topics.first(where: { $0.id == tid })?.agentId })
+                ?? (activeAgentId.isEmpty ? (agents.first(where: { $0.slug == "inbox" })?.id ?? agents.first?.id ?? "") : activeAgentId)
+        }
         guard !agentId.isEmpty else {
+            if let restore = restoreDraftOnFailure, composerText.isEmpty && pendingAttachments.isEmpty {
+                composerText = restore.0
+                pendingAttachments = restore.1
+            }
             showToast("请先等待助手加载完成", isError: true)
             return
         }
 
         let isNewTopic = (topicId == nil)
         var currentKey = topicId ?? "draft-\(UUID().uuidString)"
-        let placeholder = isNewTopic ? TopicNaming.placeholderTitle(from: prompt) : nil
+        let placeholder = isNewTopic ? TopicNaming.placeholderTitle(from: visiblePrompt) : nil
         let targetDeviceId = overrideDeviceId ?? (isNewTopic ? selectedDeviceId : activeTopic?.metadata?.deviceId)
         let targetProjectId = overrideProjectId ?? (isNewTopic ? selectedProjectId : activeTopic?.projectId)
         let targetDirId = targetProjectId.flatMap { workingDirsByProject[$0]?.first?.id }
@@ -221,7 +339,7 @@ extension AppState {
             })?.identifier
         }
         let resolvedTools = AutoToolRouter.resolveToolIds(
-            prompt: prompt,
+            prompt: visiblePrompt,
             hasFiles: !fileIds.isEmpty,
             pinnedToolIds: pinned,
             connectors: connectors,
@@ -230,11 +348,12 @@ extension AppState {
 
         if steer, let tid = topicId {
             // Appending steer message without destroying existing stream
-            appendOptimisticUserMessage(prompt: prompt, topicId: tid)
+            appendOptimisticUserMessage(prompt: visiblePrompt, topicId: tid)
         } else {
-            if let tid = topicId {
-                appendOptimisticUserMessage(prompt: prompt, topicId: tid)
-            } else {
+            // NEVER append optimistic user message when branching/editing/regenerating (parentMessageId != nil)!
+            if let tid = topicId, parentMessageId == nil {
+                appendOptimisticUserMessage(prompt: visiblePrompt, topicId: tid)
+            } else if topicId == nil {
                 activeDraftKey = currentKey
             }
             let runState = LiveRunState(
@@ -243,7 +362,7 @@ extension AppState {
                 topicId: topicId ?? "",
                 agentId: agentId,
                 model: activeModel?.id,
-                promptPreview: prompt,
+                promptPreview: visiblePrompt,
                 placeholderTitle: placeholder,
                 branchParentId: parentMessageId,
                 status: .connecting,
@@ -330,7 +449,7 @@ extension AppState {
                     if let placeholder, !placeholder.isEmpty {
                         self.protectedTitleUntil[resolvedTopicId] = (placeholder, Date().addingTimeInterval(20))
                     }
-                    self.appendOptimisticUserMessage(prompt: prompt, topicId: resolvedTopicId)
+                    self.appendOptimisticUserMessage(prompt: visiblePrompt, topicId: resolvedTopicId)
                     currentKey = resolvedTopicId
                     self.persistTopics()
                 } else {
@@ -348,11 +467,14 @@ extension AppState {
                 }
 
                 // Trigger immediate user-prompt-only naming (non-blocking)
-                if self.shouldTriggerAutoNaming(topicId: resolvedTopicId, prompt: prompt, isNewTopic: isNewTopic) {
+                if self.shouldTriggerAutoNaming(topicId: resolvedTopicId, prompt: visiblePrompt, isNewTopic: isNewTopic) {
                     Task { [weak self] in
-                        await self?.triggerImmediateTopicNaming(topicId: resolvedTopicId, prompt: prompt, force: false)
+                        await self?.triggerImmediateTopicNaming(topicId: resolvedTopicId, prompt: visiblePrompt, force: false)
                     }
                 }
+
+                // Ensure gateway URL is populated before starting stream
+                await self.ensureAgentGatewayURL()
 
                 // Connect Gateway WS stream (or safety polling inside GatewayStreamClient)
                 if !steer || self.streamClients[resolvedTopicId] == nil {
@@ -377,9 +499,10 @@ extension AppState {
                 self.handleUnauthorized(err)
             } catch {
                 self.execTasks.removeValue(forKey: currentKey)
+                self.pendingBranchParentIds.removeValue(forKey: currentKey)
                 if var run = self.liveRuns[currentKey] {
                     run.status = .error
-                    run.errorMessage = error.localizedDescription
+                    run.errorMessage = SignInErrorFormatter.describe(error: error)
                     run.completedAt = Date()
                     self.liveRuns[currentKey] = run
                 }
@@ -387,8 +510,13 @@ extension AppState {
                    let idx = self.topics.firstIndex(where: { $0.id == currentKey }) {
                     self.topics[idx].status = .failed
                 }
+                if let restore = restoreDraftOnFailure,
+                   self.composerText.isEmpty && self.pendingAttachments.isEmpty {
+                    self.composerText = restore.0
+                    self.pendingAttachments = restore.1
+                }
                 self.hapticErrorNonce &+= 1
-                self.showToast("发送失败：\(error.localizedDescription)", isError: true)
+                self.showToast("发送失败：\(SignInErrorFormatter.describe(error: error))", isError: true)
                 self.updateClockState()
             }
         }
@@ -441,7 +569,8 @@ extension AppState {
             operationId: operationId,
             topicId: topicId,
             initialToken: initialToken,
-            api: api
+            api: api,
+            urlSession: trpc.urlSession
         )
         streamClients[topicId] = client
 
@@ -516,7 +645,9 @@ extension AppState {
             let isInterrupted = reason.lowercased().contains("interrupt") || reason.lowercased().contains("cancel")
             let isViewing = (activeTopicId == topicId && isSceneActive)
             if var run = liveRuns[topicId] {
-                run.status = isInterrupted ? .interrupted : .completed
+                if isInterrupted {
+                    run.status = .interrupted
+                }
                 run.completedAt = Date()
                 liveRuns[topicId] = run
             }
@@ -527,14 +658,47 @@ extension AppState {
             }
             persistTopics()
             let title = topics.first(where: { $0.id == topicId })?.displayTitle ?? "对话"
+            let expectedAssistantId = liveRuns[topicId]?.assistantMessageId
+            let expectedBranchParent = liveRuns[topicId]?.branchParentId
+            let priorMessageCount = (messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }.count
+            let runStartedAt = liveRuns[topicId]?.startedAt ?? Date()
             Task { [weak self] in
                 guard let self else { return }
-                await self.loadMessages(forTopicId: topicId, forceRemote: true)
-                if isViewing && !isInterrupted {
-                    try? await self.api.markTopicRead(id: topicId)
-                    self.liveRuns.removeValue(forKey: topicId)
-                } else if isInterrupted {
-                    self.liveRuns.removeValue(forKey: topicId)
+                let delaysMs: [UInt64] = [0, 350, 500, 700, 1000, 1300, 1600, 2000]
+                for delay in delaysMs {
+                    if delay > 0 {
+                        try? await Task.sleep(for: .milliseconds(delay))
+                    }
+                    await self.loadMessages(forTopicId: topicId, forceRemote: true)
+                    let persisted = (self.messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }
+                    let hasExpectedId = expectedAssistantId.map { eid in
+                        persisted.contains { $0.id == eid && (!($0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || !$0.tools.isEmpty || $0.errorMessage != nil) }
+                    } ?? false
+                    let hasNewAssistant = persisted.count > priorMessageCount && persisted.contains {
+                        $0.role == "assistant"
+                            && ($0.createdAt ?? $0.updatedAt ?? .distantPast) >= runStartedAt.addingTimeInterval(-5)
+                            && (!MessageNormalizer.isLoadingPlaceholder($0.content) || !$0.tools.isEmpty || $0.errorMessage != nil)
+                    }
+                    let hasNewBranchChild = expectedBranchParent.map { pid in
+                        persisted.contains { $0.parentId == pid && $0.role == "assistant" && !MessageNormalizer.isLoadingPlaceholder($0.content) }
+                    } ?? false
+                    if hasExpectedId || hasNewAssistant || hasNewBranchChild || isInterrupted {
+                        break
+                    }
+                }
+                // Only clear state if no newer run replaced this operation in the meantime
+                let isSameRun = self.liveRuns[topicId] == nil || self.liveRuns[topicId]?.operationId == operationId || self.liveRuns[topicId]?.operationId.isEmpty == true
+                if isSameRun {
+                    self.pendingBranchParentIds.removeValue(forKey: topicId)
+                    if isViewing && !isInterrupted {
+                        try? await self.api.markTopicRead(id: topicId)
+                        self.liveRuns.removeValue(forKey: topicId)
+                    } else if isInterrupted {
+                        self.liveRuns.removeValue(forKey: topicId)
+                    } else if var finished = self.liveRuns[topicId] {
+                        finished.status = .completed
+                        self.liveRuns[topicId] = finished
+                    }
                 }
                 self.updateClockState()
             }
@@ -546,6 +710,7 @@ extension AppState {
                 }
             }
         case .failed(let message):
+            pendingBranchParentIds.removeValue(forKey: topicId)
             if var run = liveRuns[topicId] {
                 run.status = .error
                 run.errorMessage = message
@@ -588,6 +753,7 @@ extension AppState {
         execTasks[key]?.cancel()
         execTasks.removeValue(forKey: key)
         liveRuns.removeValue(forKey: key)
+        pendingBranchParentIds.removeValue(forKey: key)
         if let idx = topics.firstIndex(where: { $0.id == key }) {
             topics[idx].status = .active
         }
@@ -742,15 +908,49 @@ extension AppState {
 
     private func appendOptimisticUserMessage(prompt: String, topicId: String) {
         var current = messagesByTopic[topicId] ?? []
+        let activeTurns = MessageNormalizer.normalize(
+            current,
+            rootBranchIndex: rootBranchIndexByTopic[topicId],
+            allowPendingBranch: pendingBranchParentIds[topicId] != nil
+        )
+        let tailParentId = activeTurns.last?.sourceMessageIds.last
+            ?? activeTurns.last?.id
+            ?? current.last(where: { $0.role != "tool" })?.id
         let optimistic = ChatMessage(
             id: "local-\(UUID().uuidString)",
             role: "user",
             content: prompt,
             createdAt: Date(),
+            parentId: tailParentId,
             topicId: topicId
         )
         current.append(optimistic)
         storeMessagesInMemory(current, forTopicId: topicId)
+    }
+
+    private func preservedAttachmentIds(forMessageId messageId: String, inTopicId topicId: String) -> [String] {
+        guard let msg = (messagesByTopic[topicId] ?? []).first(where: { $0.id == messageId }) else {
+            return []
+        }
+        let rawIds = msg.fileList.map(\.id) + msg.imageList.map(\.id)
+        var seen = Set<String>()
+        return rawIds.filter { id in
+            let t = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, !t.hasPrefix("http://"), !t.hasPrefix("https://"), !t.hasPrefix("/") else { return false }
+            return seen.insert(t).inserted
+        }
+    }
+
+    private func preparePendingBranch(forUserMessageId messageId: String, topicId: String) -> Int {
+        var current = messagesByTopic[topicId] ?? []
+        let existingChildren = current.filter { $0.parentId == messageId && $0.role != "tool" }
+        let nextIdx = existingChildren.count
+        if let idx = current.firstIndex(where: { $0.id == messageId }) {
+            current[idx].activeBranchIndex = nextIdx
+            storeMessagesInMemory(current, forTopicId: topicId)
+        }
+        pendingBranchParentIds[topicId] = messageId
+        return nextIdx
     }
 
     private func findPrecedingUserTurn(before target: NormalizedTurn) -> NormalizedTurn? {

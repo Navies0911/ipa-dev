@@ -161,15 +161,26 @@ actor SessionStore {
             return []
         }
 
-        let httpCookies = HTTPCookie.cookies(withResponseHeaderFields: normalized, for: url)
-        if !httpCookies.isEmpty {
-            return httpCookies.map { StoredCookie(httpCookie: $0, fallbackDomain: url.host ?? "") }
+        let fallbackDomain = url.host ?? ""
+        let foundationCookies = HTTPCookie.cookies(withResponseHeaderFields: normalized, for: url)
+            .map { StoredCookie(httpCookie: $0, fallbackDomain: fallbackDomain) }
+        let manualCookies = splitCombinedSetCookie(rawSetCookie).compactMap { segment in
+            parseSingleSetCookie(segment, fallbackDomain: fallbackDomain)
         }
 
-        // Manual fallback parser (e.g. if URL scheme or attributes caused Foundation to skip a cookie)
-        return splitCombinedSetCookie(rawSetCookie).compactMap { segment in
-            parseSingleSetCookie(segment, fallbackDomain: url.host ?? "")
+        if foundationCookies.isEmpty {
+            return manualCookies
         }
+
+        // Always merge any cookie names parsed by the manual splitter that Foundation skipped
+        var merged = foundationCookies
+        var seenNames = Set(foundationCookies.map { $0.name.lowercased() })
+        for cookie in manualCookies {
+            if seenNames.insert(cookie.name.lowercased()).inserted {
+                merged.append(cookie)
+            }
+        }
+        return merged
     }
 
     static func applyCookieUpdates(

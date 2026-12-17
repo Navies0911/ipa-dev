@@ -9,6 +9,7 @@ struct ANSITerminalView: View {
     let text: String
     var fontSize: CGFloat = 12.5
     @Binding var autoFollow: Bool
+    var isFramed: Bool = true
 
     @State private var zoomScale: CGFloat = 1.0
     @GestureState private var pinchDelta: CGFloat = 1.0
@@ -19,10 +20,11 @@ struct ANSITerminalView: View {
     private static let maxRenderedBytes = 200_000
     private let bottomAnchorID = "ansi-terminal-bottom-anchor"
 
-    init(text: String, fontSize: CGFloat = 12.5, autoFollow: Binding<Bool>) {
+    init(text: String, fontSize: CGFloat = 12.5, autoFollow: Binding<Bool>, isFramed: Bool = true) {
         self.text = text
         self.fontSize = fontSize
         self._autoFollow = autoFollow
+        self.isFramed = isFramed
     }
 
     private var effectiveFontSize: CGFloat {
@@ -30,7 +32,7 @@ struct ANSITerminalView: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: OCRadius.tile, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: isFramed ? OCRadius.tile : 0, style: .continuous)
         let prepared = prepareDisplayText(text)
         let rendered = ANSIParser.parse(prepared.body, theme: theme, fontSize: effectiveFontSize)
 
@@ -39,14 +41,14 @@ struct ANSITerminalView: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: OCSpacing.xs) {
                         if prepared.wasTruncated {
-                            Text("Earlier output trimmed to keep scrolling responsive.")
+                            Text("已裁剪较早输出以保持滚动流畅。")
                                 .font(OCTypography.uiMicro)
                                 .foregroundStyle(theme.textMuted)
                                 .padding(.bottom, OCSpacing.xs)
                         }
 
                         if text.isEmpty {
-                            Text("Waiting for output…")
+                            Text("等待输出…")
                                 .font(OCTypography.code(size: effectiveFontSize))
                                 .foregroundStyle(theme.textMuted)
                         } else if isWrapped {
@@ -119,7 +121,9 @@ struct ANSITerminalView: View {
         }
         .background(theme.codeBg, in: shape)
         .overlay {
-            shape.strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+            if isFramed {
+                shape.strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+            }
         }
         .clipShape(shape)
         .onDisappear {
@@ -140,7 +144,7 @@ struct ANSITerminalView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isWrapped ? "Disable line wrap" : "Enable line wrap")
+            .accessibilityLabel(isWrapped ? "关闭自动换行" : "开启自动换行")
 
             Button {
                 UIPasteboard.general.string = ANSIParser.stripCodes(text)
@@ -160,7 +164,7 @@ struct ANSITerminalView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Copy terminal output")
+            .accessibilityLabel("复制终端输出")
         }
         .padding(.horizontal, 4)
         .background(theme.bgTile.opacity(0.9), in: Capsule())
@@ -175,7 +179,7 @@ struct ANSITerminalView: View {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.down")
                     .font(.system(size: 11, weight: .semibold))
-                Text("Follow")
+                Text("跟随底部")
                     .font(OCTypography.uiMicroMedium)
             }
             .foregroundStyle(theme.textPrimary)

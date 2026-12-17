@@ -29,6 +29,7 @@ struct SlashCommandPopover: View {
                             Text(item.cmd)
                                 .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(theme.accentPrimary)
+                                .frame(minWidth: 72, alignment: .leading)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.label)
                                     .font(.system(size: 13.5, weight: .medium))

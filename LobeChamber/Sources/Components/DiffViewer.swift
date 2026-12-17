@@ -8,30 +8,30 @@ struct DiffViewer: View {
 
     let diffText: String
     var fontSize: CGFloat = 12.5
+    var isFramed: Bool = true
 
     @State private var isWrapped = false
     @State private var copied = false
     @State private var viewportWidth: CGFloat = 0
     @State private var copyResetTask: Task<Void, Never>?
 
-    init(diffText: String, fontSize: CGFloat = 12.5) {
+    init(diffText: String, fontSize: CGFloat = 12.5, isFramed: Bool = true) {
         self.diffText = diffText
         self.fontSize = fontSize
+        self.isFramed = isFramed
     }
 
     var body: some View {
         let parsed = ParsedDiff.parse(diffText)
-        let shape = RoundedRectangle(cornerRadius: OCRadius.tile, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: isFramed ? OCRadius.tile : 0, style: .continuous)
 
         VStack(alignment: .leading, spacing: 0) {
             headerBar(additions: parsed.additions, deletions: parsed.deletions)
 
-            Rectangle()
-                .fill(theme.divider)
-                .frame(height: OCMetrics.hairline)
+            OCHairline()
 
             if parsed.lines.isEmpty {
-                Text("No diff changes")
+                Text("暂无可展示的 Diff 内容")
                     .font(OCTypography.uiCaptionRegular)
                     .foregroundStyle(theme.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -42,7 +42,9 @@ struct DiffViewer: View {
         }
         .background(theme.codeBg, in: shape)
         .overlay {
-            shape.strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+            if isFramed {
+                shape.strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+            }
         }
         .clipShape(shape)
         .background {
@@ -88,7 +90,7 @@ struct DiffViewer: View {
                 HStack(spacing: 4) {
                     Image(systemName: isWrapped ? "text.alignleft" : "arrow.right.to.line.compact")
                         .font(.system(size: 11.5, weight: .medium))
-                    Text("Wrap")
+                    Text("换行")
                         .font(OCTypography.uiMicroMedium)
                 }
                 .foregroundStyle(isWrapped ? theme.textPrimary : theme.textMuted)
@@ -104,7 +106,7 @@ struct DiffViewer: View {
                 HStack(spacing: 4) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11.5, weight: .medium))
-                    Text(copied ? "Copied" : "Copy")
+                    Text(copied ? "已复制" : "复制")
                         .font(OCTypography.uiMicroMedium)
                 }
                 .foregroundStyle(copied ? theme.statusCompleted : theme.textMuted)
@@ -124,14 +126,16 @@ struct DiffViewer: View {
         let gutterWidth = CGFloat(max(2, String(parsed.maxLineNumber).count)) * (fontSize * 0.62) + 8
 
         if isWrapped {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(parsed.lines) { line in
-                    diffRow(line: line, gutterWidth: gutterWidth, wrapped: true)
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(parsed.lines) { line in
+                        diffRow(line: line, gutterWidth: gutterWidth, wrapped: true)
+                    }
                 }
+                .padding(.vertical, OCSpacing.xs)
             }
-            .padding(.vertical, OCSpacing.xs)
         } else {
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollView([.vertical, .horizontal], showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(parsed.lines) { line in
                         diffRow(line: line, gutterWidth: gutterWidth, wrapped: false)

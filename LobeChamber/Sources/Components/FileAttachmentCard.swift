@@ -36,7 +36,7 @@ struct FileAttachmentCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(file.name.isEmpty ? "Attachment" : file.name)
+                    Text(file.name.isEmpty ? "附件" : file.name)
                         .font(OCTypography.uiCaption)
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
@@ -54,10 +54,10 @@ struct FileAttachmentCard: View {
             .ocTile(cornerRadius: 14)
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle())
         .disabled(isLoading)
-        .accessibilityLabel(file.name.isEmpty ? "Attachment" : file.name)
-        .accessibilityHint(isLoading ? "Downloading" : "Opens preview")
+        .accessibilityLabel(file.name.isEmpty ? "附件" : file.name)
+        .accessibilityHint(isLoading ? "正在下载" : "轻点预览")
     }
 
     @ViewBuilder
@@ -85,7 +85,7 @@ struct FileAttachmentCard: View {
                     Text("·")
                         .font(OCTypography.uiMicro)
                         .foregroundStyle(theme.textSeparator)
-                    Text("Link expired")
+                    Text("链接已过期")
                         .font(OCTypography.uiMicroMedium)
                         .foregroundStyle(theme.statusAttention)
                         .lineLimit(1)
@@ -93,7 +93,7 @@ struct FileAttachmentCard: View {
                     Text("·")
                         .font(OCTypography.uiMicro)
                         .foregroundStyle(theme.textSeparator)
-                    Text(hours <= 1 ? "Expires in <1h" : "Expires in \(hours)h")
+                    Text(hours <= 1 ? "不足 1 小时过期" : "\(hours) 小时后过期")
                         .font(OCTypography.uiMicroMedium)
                         .monospacedDigit()
                         .foregroundStyle(theme.statusAttention)
@@ -112,8 +112,8 @@ struct FileAttachmentCard: View {
                 .controlSize(.small)
                 .tint(theme.textMuted)
                 .frame(width: 24, height: 24)
-        } else if case .expired = expiry, file.id.isEmpty {
-            Text("Expired")
+        } else if case .expired = expiry {
+            Text("已过期")
                 .font(OCTypography.uiMicroMedium)
                 .foregroundStyle(theme.statusAttention)
                 .padding(.horizontal, OCSpacing.sm)
@@ -143,31 +143,31 @@ private struct FileBadgeMeta {
         case "pdf":
             return FileBadgeMeta(label: "PDF", systemImage: "doc.richtext", tint: theme.statusError)
         case "ppt", "pptx", "key":
-            return FileBadgeMeta(label: "Slides", systemImage: "rectangle.on.rectangle.angled", tint: theme.statusAttention)
+            return FileBadgeMeta(label: "演示文稿", systemImage: "rectangle.on.rectangle.angled", tint: theme.statusAttention)
         case "doc", "docx", "pages", "rtf":
-            return FileBadgeMeta(label: "Document", systemImage: "doc.text", tint: theme.statusRunning)
+            return FileBadgeMeta(label: "文档", systemImage: "doc.text", tint: theme.statusRunning)
         case "xls", "xlsx", "numbers", "csv":
-            return FileBadgeMeta(label: ext == "csv" ? "CSV" : "Spreadsheet", systemImage: "tablecells", tint: theme.statusCompleted)
+            return FileBadgeMeta(label: ext == "csv" ? "CSV" : "表格", systemImage: "tablecells", tint: theme.statusCompleted)
         case "zip", "tar", "gz", "tgz", "7z", "rar":
-            return FileBadgeMeta(label: "Archive", systemImage: "archivebox", tint: theme.textSecondary)
+            return FileBadgeMeta(label: "压缩包", systemImage: "archivebox", tint: theme.textSecondary)
         case "html", "htm":
             return FileBadgeMeta(label: "HTML", systemImage: "doc.plaintext", tint: theme.link)
         case "png", "jpg", "jpeg", "webp", "gif", "heic", "svg":
             return FileBadgeMeta(label: ext.uppercased(), systemImage: "photo", tint: theme.link)
         case "mp3", "wav", "m4a", "aac", "ogg", "flac":
-            return FileBadgeMeta(label: "Audio", systemImage: "waveform", tint: theme.textSecondary)
+            return FileBadgeMeta(label: "音频", systemImage: "waveform", tint: theme.textSecondary)
         case "mp4", "mov", "webm", "mkv":
-            return FileBadgeMeta(label: "Video", systemImage: "film", tint: theme.textSecondary)
+            return FileBadgeMeta(label: "视频", systemImage: "film", tint: theme.textSecondary)
         case "json", "yaml", "yml", "xml", "toml", "md", "txt", "swift", "ts", "tsx", "js", "py", "go", "rs", "sql", "sh":
             return FileBadgeMeta(label: ext.uppercased(), systemImage: "chevron.left.forwardslash.chevron.right", tint: theme.inlineCodeText)
         default:
             if mime.hasPrefix("image/") {
-                return FileBadgeMeta(label: "Image", systemImage: "photo", tint: theme.link)
+                return FileBadgeMeta(label: "图片", systemImage: "photo", tint: theme.link)
             }
             if mime == "application/pdf" {
                 return FileBadgeMeta(label: "PDF", systemImage: "doc.richtext", tint: theme.statusError)
             }
-            let label = ext.isEmpty ? "File" : ext.uppercased()
+            let label = ext.isEmpty ? "文件" : ext.uppercased()
             return FileBadgeMeta(label: label, systemImage: "doc", tint: theme.textMuted)
         }
     }
@@ -177,6 +177,15 @@ private enum PresignedExpiry {
     case valid
     case expiringSoon(hours: Int)
     case expired
+
+    private static let formatterLock = NSLock()
+    private static let amzDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        return formatter
+    }()
 
     static func parse(from rawURL: String?) -> PresignedExpiry? {
         guard let rawURL,
@@ -192,12 +201,11 @@ private enum PresignedExpiry {
             return nil
         }
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        formatterLock.lock()
+        let issuedAt = amzDateFormatter.date(from: amzDate.trimmingCharacters(in: .whitespacesAndNewlines))
+        formatterLock.unlock()
 
-        guard let issuedAt = formatter.date(from: amzDate.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let issuedAt else {
             return nil
         }
 

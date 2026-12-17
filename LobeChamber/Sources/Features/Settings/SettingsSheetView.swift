@@ -13,7 +13,22 @@ struct SettingsSheetView: View {
     @State private var isSignOutConfirmPresented: Bool = false
 
     private var chatModels: [ModelItem] {
-        appState.models.filter { $0.enabled && $0.type == "chat" }
+        appState.models.filter { $0.enabled && $0.type == "chat" && !$0.id.lowercased().contains("embedding") }
+    }
+
+    private func modelTag(for model: ModelItem) -> String {
+        "\(model.providerId)::\(model.id)"
+    }
+
+    private func currentModelTag(providerId: String?, modelId: String?) -> String {
+        guard let mid = modelId, !mid.isEmpty else { return "" }
+        if let pid = providerId, !pid.isEmpty {
+            return "\(pid)::\(mid)"
+        }
+        if let match = chatModels.first(where: { $0.id == mid }) {
+            return modelTag(for: match)
+        }
+        return ""
     }
 
     private var appVersionString: String {
@@ -34,6 +49,8 @@ struct SettingsSheetView: View {
                 aboutSection
                 signOutSection
             }
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -62,14 +79,22 @@ struct SettingsSheetView: View {
     private var accountSection: some View {
         Section("账号与服务器") {
             if let user = appState.currentUser {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(user.displayName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                    if let email = user.email, !email.isEmpty {
-                        Text(email)
-                            .font(.system(size: 13))
-                            .foregroundStyle(theme.textMuted)
+                HStack(spacing: 12) {
+                    let initial = String(user.displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+                    Text(initial.isEmpty ? "U" : initial)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.accentPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(theme.accentPrimary.opacity(theme.isDark ? 0.16 : 0.10), in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(user.displayName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        if let email = user.email, !email.isEmpty {
+                            Text(email)
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.textMuted)
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -97,6 +122,8 @@ struct SettingsSheetView: View {
             }
             .disabled(isTestingConnection)
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var appearanceSection: some View {
@@ -134,6 +161,8 @@ struct SettingsSheetView: View {
                 set: { val in appState.updateSettings { $0.hapticsEnabled = val } }
             ))
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private func themeSwatchCard(preset: ThemePreset, title: String, subtitle: String) -> some View {
@@ -155,11 +184,19 @@ struct SettingsSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(theme.divider, lineWidth: 0.5)
+                        .strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
                 )
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
+                HStack(spacing: 4) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 2)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(theme.accentPrimary)
+                    }
+                }
                 Text(subtitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.textMuted)
@@ -178,34 +215,37 @@ struct SettingsSheetView: View {
     private var behaviorSection: some View {
         Section("模型与行为") {
             Picker("默认对话模型", selection: Binding(
-                get: { appState.settings.preferredModelId ?? "" },
-                set: { newId in
-                    let match = chatModels.first(where: { $0.id == newId })
-                    appState.updateSettings { s in
-                        s.preferredModelId = newId.isEmpty ? nil : newId
-                        s.preferredProviderId = match?.providerId
+                get: { currentModelTag(providerId: appState.settings.preferredProviderId, modelId: appState.settings.preferredModelId) },
+                set: { newTag in
+                    if newTag.isEmpty {
+                        appState.updateSettings { s in
+                            s.preferredModelId = nil
+                            s.preferredProviderId = nil
+                        }
+                    } else if let match = chatModels.first(where: { modelTag(for: $0) == newTag }) {
+                        Task { await appState.selectModel(match) }
                     }
                 }
             )) {
                 Text("跟随助手默认").tag("")
-                ForEach(chatModels) { model in
-                    Text("\(model.displayName) (\(model.providerId))").tag(model.id)
+                ForEach(chatModels, id: \.self) { model in
+                    Text("\(model.shortLabel)（\(model.providerId)）").tag(modelTag(for: model))
                 }
             }
 
-            Picker("快速命名/辅助模型", selection: Binding(
-                get: { appState.settings.fastModelOverrideId ?? "" },
-                set: { newId in
-                    let match = chatModels.first(where: { $0.id == newId })
+            Picker("快速命名 / 辅助模型", selection: Binding(
+                get: { currentModelTag(providerId: appState.settings.fastProviderOverrideId, modelId: appState.settings.fastModelOverrideId) },
+                set: { newTag in
+                    let match = chatModels.first(where: { modelTag(for: $0) == newTag })
                     appState.updateSettings { s in
-                        s.fastModelOverrideId = newId.isEmpty ? nil : newId
+                        s.fastModelOverrideId = match?.id
                         s.fastProviderOverrideId = match?.providerId
                     }
                 }
             )) {
-                Text("自动选择 (推荐)").tag("")
-                ForEach(chatModels) { model in
-                    Text("\(model.displayName) (\(model.providerId))").tag(model.id)
+                Text("自动选择（推荐）").tag("")
+                ForEach(chatModels, id: \.self) { model in
+                    Text("\(model.shortLabel)（\(model.providerId)）").tag(modelTag(for: model))
                 }
             }
 
@@ -219,6 +259,8 @@ struct SettingsSheetView: View {
                 set: { val in appState.updateSettings { $0.keepAwakeInTerminal = val } }
             ))
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var notificationsSection: some View {
@@ -242,6 +284,8 @@ struct SettingsSheetView: View {
         } footer: {
             Text("自签名版本使用系统本地通知，无需付费开发者 APNs 推送证书。")
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var devicesSection: some View {
@@ -256,6 +300,8 @@ struct SettingsSheetView: View {
                 }
             }
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var storageSection: some View {
@@ -271,6 +317,8 @@ struct SettingsSheetView: View {
             }
             .foregroundStyle(theme.statusError)
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var aboutSection: some View {
@@ -280,6 +328,8 @@ struct SettingsSheetView: View {
                 DiagnosticsSheetView(appState: appState)
             }
         }
+        .listRowBackground(theme.bgElevated)
+        .listRowSeparatorTint(theme.divider)
     }
 
     private var signOutSection: some View {
@@ -291,6 +341,7 @@ struct SettingsSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             }
         }
+        .listRowBackground(theme.bgElevated)
     }
 
     private func refreshStorageSizes() async {

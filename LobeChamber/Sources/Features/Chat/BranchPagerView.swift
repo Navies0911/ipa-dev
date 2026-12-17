@@ -14,7 +14,8 @@ struct BranchPagerView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(currentIndex <= 0)
@@ -30,7 +31,8 @@ struct BranchPagerView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(currentIndex >= totalCount - 1)

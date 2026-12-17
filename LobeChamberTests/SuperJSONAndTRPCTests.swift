@@ -193,4 +193,82 @@ final class SuperJSONAndTRPCTests: XCTestCase {
         XCTAssertFalse(redacted.contains("deadbeef"))
         XCTAssertFalse(redacted.contains("hunter2"))
     }
+
+    func testRetryPolicyAndNetworkErrorMapping() {
+        // Pre-connect / TLS handshake failures are safe to retry for both GET and POST
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.secureConnectionFailed), isIdempotent: true))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.secureConnectionFailed), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotConnectToHost), isIdempotent: true))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotConnectToHost), isIdempotent: false))
+
+        // Post-connect / transient lookup errors retry only on idempotent requests (never POST mutations)
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.networkConnectionLost), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.networkConnectionLost), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.timedOut), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.timedOut), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: false))
+
+        // Non-retryable & cancellation
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.notConnectedToInternet), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.badURL), isIdempotent: true))
+        XCTAssertFalse(TRPCClient.isRetryable(error: CancellationError(), isIdempotent: true))
+
+        // -1005 must NOT map to .offline
+        let lostMapped = TRPCClient.mapNetworkError(URLError(.networkConnectionLost))
+        if case .networkError(let msg) = lostMapped {
+            XCTAssertTrue(msg.contains("-1005"))
+        } else {
+            XCTFail("Expected .networkError for -1005, got \(lostMapped)")
+        }
+
+        // Only true offline codes map to .offline
+        if case .offline = TRPCClient.mapNetworkError(URLError(.notConnectedToInternet)) {} else {
+            XCTFail("Expected .offline for .notConnectedToInternet")
+        }
+        if case .offline = TRPCClient.mapNetworkError(URLError(.dataNotAllowed)) {} else {
+            XCTFail("Expected .offline for .dataNotAllowed")
+        }
+
+        // -1200 gets descriptive Chinese TLS message
+        if case .networkError(let tlsMsg) = TRPCClient.mapNetworkError(URLError(.secureConnectionFailed)) {
+            XCTAssertTrue(tlsMsg.contains("TLS"))
+            XCTAssertTrue(tlsMsg.contains("-1200"))
+        } else {
+            XCTFail("Expected .networkError for -1200")
+        }
+    }
+
+    func testPercentEncodeQueryValueEncodesColonsAndCommas() {
+        let encoded = TRPCClient.percentEncodeQueryValue(#"{"0":{"json":null},"1":true}"#)
+        XCTAssertFalse(encoded.contains(":"))
+        XCTAssertFalse(encoded.contains(","))
+        XCTAssertTrue(encoded.contains("%3A"))
+        XCTAssertTrue(encoded.contains("%2C"))
+        XCTAssertTrue(encoded.contains("%7B"))
+        XCTAssertTrue(encoded.contains("%7D"))
+    }
+
+    func testDefaultURLSessionConfigAndSetCookieMerge() throws {
+        let store = SessionStore(keychain: KeychainStore(service: "test.service.config"))
+        let client = TRPCClient(sessionStore: store)
+        XCTAssertEqual(client.urlSession.configuration.httpMaximumConnectionsPerHost, 2)
+        XCTAssertTrue(client.urlSession.configuration.waitsForConnectivity)
+        XCTAssertFalse(client.urlSession.configuration.httpShouldSetCookies)
+
+        // Merged parser retains cookies even when a combined header contains Expires commas and extra attributes
+        let url = try XCTUnwrap(URL(string: "https://your-lobehub.example.com/api/auth/sign-in/email"))
+        let combined = [
+            "locale=zh-CN; Path=/; Expires=Thu, 01 Jan 2099 00:00:00 GMT; SameSite=Lax",
+            "__Secure-better-auth.session_token=tok_merged; Path=/; Expires=Fri, 02 Jan 2099 12:30:00 GMT; HttpOnly; Secure; SameSite=Lax; Partitioned",
+            "__Host-csrf=csrf_val; Path=/; Secure",
+        ].joined(separator: ", ")
+        let parsed = SessionStore.parseSetCookieHeaders(["Set-Cookie": combined], for: url)
+        XCTAssertEqual(parsed.count, 3)
+        XCTAssertEqual(parsed.first(where: { $0.name == "locale" })?.value, "zh-CN")
+        XCTAssertEqual(parsed.first(where: { $0.name == "__Secure-better-auth.session_token" })?.value, "tok_merged")
+        XCTAssertEqual(parsed.first(where: { $0.name == "__Host-csrf" })?.value, "csrf_val")
+    }
 }

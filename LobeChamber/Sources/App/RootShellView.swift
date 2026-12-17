@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RootShellView: View {
     @Bindable var appState: AppState
@@ -27,35 +28,42 @@ struct RootShellView: View {
             SearchSheetView(appState: appState)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isSettingsPresented) {
             SettingsSheetView(appState: appState)
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isToolsHubPresented) {
             ToolsHubSheet(appState: appState)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isContextSheetPresented) {
             ContextSheetView(appState: appState)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isContextUsagePresented) {
             ContextUsageSheet(appState: appState)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isCapabilitySheetPresented) {
             CapabilityLimitsSheet(appState: appState)
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isModelPickerPresented) {
             ModelPickerSheet(appState: appState)
                 .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isDevicesSheetPresented) {
             NavigationStack {
@@ -63,6 +71,7 @@ struct RootShellView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(24)
+            .presentationBackground(theme.bgCanvas)
         }
         .sheet(isPresented: $appState.isDiagnosticsSheetPresented) {
             NavigationStack {
@@ -75,37 +84,49 @@ struct RootShellView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(24)
+            .presentationBackground(theme.codeBg)
         }
         .sheet(isPresented: $appState.isNewProjectSheetPresented) {
             ProjectEditorSheet(appState: appState, project: nil)
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(item: $appState.editingProject) { project in
             ProjectEditorSheet(appState: appState, project: project)
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
         .sheet(item: $appState.previewFile) { payload in
             QuickLookSheet(url: payload.url)
         }
         .sheet(item: $appState.expandedWidget) { payload in
-            NavigationStack {
-                SandboxedWebCard(
-                    kind: payload.kind,
-                    code: payload.code,
-                    title: payload.title,
-                    incomplete: false
-                )
-                .padding()
-                .background(theme.bgCanvas.ignoresSafeArea())
-                .navigationTitle(payload.title ?? payload.kind.rawValue.uppercased())
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("完成") { appState.expandedWidget = nil }
-                    }
+            SandboxedWebExpandedSheet(
+                kind: payload.kind,
+                code: payload.code,
+                title: payload.title,
+                onSendPrompt: { prompt in
+                    appState.handleWidgetPrompt(prompt)
                 }
+            )
+            .environment(\.appTheme, theme)
+            .presentationCornerRadius(24)
+            .presentationBackground(theme.bgCanvas)
+        }
+        .fullScreenCover(item: $appState.previewImage) { payload in
+            let fileService = appState.files
+            RemoteImageLightboxSheet(
+                url: payload.url,
+                fileId: payload.fileId,
+                title: payload.title,
+                serverBaseURL: appState.currentServerURL,
+                loader: { try await fileService.downloadAuthenticatedData(urlString: $0) }
+            )
+        }
+        .onChange(of: appState.isLeftDrawerOpen || appState.isRightDrawerOpen) { _, open in
+            if open {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: appState.hapticSendNonce) { _, _ in appState.settings.hapticsEnabled }
@@ -159,19 +180,33 @@ struct RootShellView: View {
                 // Left Sessions Drawer
                 SessionsDrawerView(appState: appState)
                     .frame(width: leftWidth, height: geo.size.height)
-                    .background(theme.bgSidebar)
-                    .shadow(color: .black.opacity(appState.isLeftDrawerOpen ? 0.25 : 0), radius: 20, x: 4, y: 0)
+                    .background(theme.bgSidebar.ignoresSafeArea())
+                    .overlay(alignment: .trailing) {
+                        Rectangle()
+                            .fill(theme.divider)
+                            .frame(width: OCMetrics.hairline)
+                            .ignoresSafeArea()
+                    }
+                    .shadow(color: .black.opacity(appState.isLeftDrawerOpen ? 0.28 : 0), radius: 22, x: 4, y: 0)
                     .offset(x: appState.isLeftDrawerOpen ? min(0, dragOffset) : -leftWidth)
                     .zIndex(20)
+                    .allowsHitTesting(appState.isLeftDrawerOpen)
                     .accessibilityHidden(!appState.isLeftDrawerOpen)
 
                 // Right Workspace Drawer
                 WorkspaceDrawerView(appState: appState)
                     .frame(width: rightWidth, height: geo.size.height)
-                    .background(theme.bgSidebar)
-                    .shadow(color: .black.opacity(appState.isRightDrawerOpen ? 0.25 : 0), radius: 20, x: -4, y: 0)
+                    .background(theme.bgSidebar.ignoresSafeArea())
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(theme.divider)
+                            .frame(width: OCMetrics.hairline)
+                            .ignoresSafeArea()
+                    }
+                    .shadow(color: .black.opacity(appState.isRightDrawerOpen ? 0.28 : 0), radius: 22, x: -4, y: 0)
                     .offset(x: appState.isRightDrawerOpen ? max(width - rightWidth, width - rightWidth + dragOffset) : width)
                     .zIndex(25)
+                    .allowsHitTesting(appState.isRightDrawerOpen)
                     .accessibilityHidden(!appState.isRightDrawerOpen)
             }
             .animation(OCMotion.layout, value: appState.isLeftDrawerOpen)
@@ -242,9 +277,9 @@ struct RootShellView: View {
             }
         } label: {
             HStack(spacing: 10) {
-                Circle()
-                    .fill(toast.isError ? theme.statusError : (toast.topicId != nil ? theme.statusCompleted : theme.accentPrimary))
-                    .frame(width: 8, height: 8)
+                Image(systemName: toast.isError ? "exclamationmark.circle.fill" : (toast.topicId != nil ? "checkmark.circle.fill" : "info.circle.fill"))
+                    .font(.system(size: 14))
+                    .foregroundStyle(toast.isError ? theme.statusError : (toast.topicId != nil ? theme.statusCompleted : theme.accentPrimary))
                 Text(toast.message)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(theme.textPrimary)

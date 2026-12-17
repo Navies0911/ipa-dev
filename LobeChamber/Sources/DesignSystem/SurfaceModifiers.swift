@@ -38,6 +38,7 @@ private struct OCSurfaceButtonModifier: ViewModifier {
 private struct OCSurfaceRaisedModifier: ViewModifier {
     @Environment(\.appTheme) private var theme
     let cornerRadius: CGFloat
+    let isFocused: Bool
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -62,15 +63,19 @@ private struct OCSurfaceRaisedModifier: ViewModifier {
             .overlay {
                 shape
                     .strokeBorder(
-                        Color.black.opacity(theme.isDark ? 0.58 : 0.09),
-                        lineWidth: OCMetrics.hairline
+                        isFocused
+                            ? theme.accentBorder
+                            : Color.black.opacity(theme.isDark ? 0.58 : 0.09),
+                        lineWidth: isFocused ? 1.0 : OCMetrics.hairline
                     )
             }
             .shadow(
-                color: Color.black.opacity(theme.isDark ? 0.36 : 0.08),
-                radius: 12,
+                color: isFocused
+                    ? theme.accentPrimary.opacity(theme.isDark ? 0.24 : 0.14)
+                    : Color.black.opacity(theme.isDark ? 0.36 : 0.08),
+                radius: isFocused ? 16 : 12,
                 x: 0,
-                y: 4
+                y: isFocused ? 6 : 4
             )
     }
 }
@@ -104,6 +109,10 @@ private struct OCSurfaceFloatingModifier: ViewModifier {
 
     private func fallbackFloating(content: Content, shape: RoundedRectangle) -> some View {
         content
+            .background(
+                theme.bgElevated.opacity(theme.isDark ? 0.55 : 0.65),
+                in: shape
+            )
             .background(.ultraThinMaterial, in: shape)
             .overlay {
                 shape
@@ -142,13 +151,58 @@ private struct OCTileModifier: ViewModifier {
     }
 }
 
+/// Subtle tactile press feedback respecting `accessibilityReduceMotion`.
+struct OCTactileButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var pressedScale: CGFloat = 0.975
+    var pressedOpacity: Double = 0.88
+
+    init(pressedScale: CGFloat = 0.975, pressedOpacity: Double = 0.88) {
+        self.pressedScale = pressedScale
+        self.pressedOpacity = pressedOpacity
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
+            .opacity(configuration.isPressed ? pressedOpacity : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Consistent theme-tinted 0.5pt horizontal hairline divider.
+struct OCHairline: View {
+    @Environment(\.appTheme) private var theme
+    var opacity: Double = 1.0
+
+    init(opacity: Double = 1.0) {
+        self.opacity = opacity
+    }
+
+    var body: some View {
+        Rectangle()
+            .fill(theme.divider.opacity(opacity))
+            .frame(height: OCMetrics.hairline)
+    }
+}
+
+private struct OCThemedSheetListModifier: ViewModifier {
+    @Environment(\.appTheme) private var theme
+
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
+    }
+}
+
 extension View {
     func ocSurfaceButton(cornerRadius: CGFloat = 12) -> some View {
         modifier(OCSurfaceButtonModifier(cornerRadius: cornerRadius))
     }
 
-    func ocSurfaceRaised(cornerRadius: CGFloat = 24) -> some View {
-        modifier(OCSurfaceRaisedModifier(cornerRadius: cornerRadius))
+    func ocSurfaceRaised(cornerRadius: CGFloat = 24, isFocused: Bool = false) -> some View {
+        modifier(OCSurfaceRaisedModifier(cornerRadius: cornerRadius, isFocused: isFocused))
     }
 
     func ocSurfaceFloating(cornerRadius: CGFloat = 18) -> some View {
@@ -157,5 +211,9 @@ extension View {
 
     func ocTile(cornerRadius: CGFloat = 12) -> some View {
         modifier(OCTileModifier(cornerRadius: cornerRadius))
+    }
+
+    func ocThemedSheetList() -> some View {
+        modifier(OCThemedSheetListModifier())
     }
 }

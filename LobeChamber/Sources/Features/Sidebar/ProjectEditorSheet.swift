@@ -28,12 +28,15 @@ struct ProjectEditorSheet: View {
                             .autocorrectionDisabled()
                     }
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
                             .font(.system(size: 13))
                             .foregroundStyle(theme.statusError)
                     }
+                    .listRowBackground(theme.statusErrorBg)
                 }
                 if let project {
                     Section {
@@ -47,8 +50,11 @@ struct ProjectEditorSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
+                    .listRowBackground(theme.bgElevated)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
             .navigationTitle(isEditing ? "编辑项目" : "新建项目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

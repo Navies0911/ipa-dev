@@ -5,135 +5,273 @@ struct MessageTurnView: View {
     @Bindable var appState: AppState
     let turn: NormalizedTurn
     let isHighlighted: Bool
+    var onRequestDelete: ((NormalizedTurn) -> Void)? = nil
 
     @Environment(\.appTheme) private var theme
+    @ScaledMetric(relativeTo: .body) private var scaledBodySize: CGFloat = 16
     @State private var copiedFeedback: Bool = false
     @State private var showUsagePopover: Bool = false
     @State private var isTransforming: Bool = false
+    @FocusState private var isEditFocused: Bool
 
     private var isUser: Bool { turn.role == "user" }
+    private var isEditingThis: Bool { isUser && appState.editingMessageId == turn.id }
+    private var bodyFontSize: CGFloat { min(28, max(13, scaledBodySize)) }
+    private var allImages: [MessageImageItem] { turn.images + turn.exportedImages }
+    private var allFiles: [MessageFileItem] { turn.files + turn.exportedFiles }
+
+    private var hasVisibleContent: Bool {
+        let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if !isUser && MessageNormalizer.isLoadingPlaceholder(trimmed) {
+            return false
+        }
+        return true
+    }
 
     var body: some View {
         Group {
             if isUser {
-                userBubble
+                userSection
             } else {
                 assistantTurn
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.top, isUser ? 12 : 4)
+        .padding(.bottom, 4)
         .background(
             isHighlighted
-                ? theme.accentPrimary.opacity(0.10)
+                ? theme.accentSoftBg
                 : Color.clear,
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
         .animation(OCMotion.layout, value: isHighlighted)
     }
 
     // MARK: - User Message
-    private var userBubble: some View {
-        HStack {
-            Spacer(minLength: 44)
-            VStack(alignment: .trailing, spacing: 8) {
-                if !turn.images.isEmpty {
-                    imagesStrip
+    @ViewBuilder
+    private var userSection: some View {
+        if isEditingThis {
+            inlineEditCard
+        } else {
+            userBubble
+        }
+    }
+
+    private var inlineEditCard: some View {
+        let canSave = !appState.editingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !appState.isSavingEdit
+            && !appState.isCurrentChatRunning
+
+        return VStack(alignment: .leading, spacing: 10) {
+            TextField("修改你的消息…", text: $appState.editingText, axis: .vertical)
+                .lineLimit(2...10)
+                .font(.system(size: bodyFontSize))
+                .lineSpacing(5)
+                .foregroundStyle(theme.textPrimary)
+                .focused($isEditFocused)
+                .disabled(appState.isSavingEdit)
+
+            if let editError = appState.editError, !editError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.statusError)
+                    Text(editError)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.statusError)
+                        .lineLimit(2)
                 }
-                if !turn.files.isEmpty {
-                    filesList
+            }
+
+            OCHairline()
+
+            HStack(spacing: 8) {
+                Button("取消") {
+                    isEditFocused = false
+                    appState.cancelEditingMessage()
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
+                .buttonStyle(OCTactileButtonStyle())
+                .disabled(appState.isSavingEdit)
+
+                Spacer(minLength: 4)
+
+                Button("仅保存") {
+                    isEditFocused = false
+                    Task { await appState.saveEditedMessage(onlySave: true) }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(canSave ? theme.textPrimary : theme.textSeparator)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .background(theme.bgTileInset, in: Capsule())
+                .buttonStyle(OCTactileButtonStyle())
+                .disabled(!canSave)
+
+                Button {
+                    isEditFocused = false
+                    Task { await appState.saveEditedMessage(onlySave: false) }
+                } label: {
+                    HStack(spacing: 5) {
+                        if appState.isSavingEdit {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                                .tint(theme.accentPrimaryFg)
+                        }
+                        Text("保存并重新发送")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(canSave ? theme.accentPrimaryFg : theme.textMuted)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 34)
+                    .background(canSave ? theme.accentPrimary : theme.bgTileInset, in: Capsule())
+                }
+                .buttonStyle(OCTactileButtonStyle())
+                .disabled(!canSave)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .ocSurfaceRaised(cornerRadius: 18, isFocused: true)
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                isEditFocused = true
+            }
+        }
+    }
+
+    private var userBubble: some View {
+        let isLocal = turn.id.hasPrefix("local-")
+        let canEdit = !isLocal && !appState.isCurrentChatRunning && !appState.isActiveTopicBoundToOfflineDevice
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 18,
+            bottomTrailingRadius: 6,
+            topTrailingRadius: 18,
+            style: .continuous
+        )
+
+        return HStack {
+            Spacer(minLength: 44)
+            VStack(alignment: .trailing, spacing: 6) {
+                if !allImages.isEmpty {
+                    imagesStrip(images: allImages, alignTrailing: true)
+                }
+                if !allFiles.isEmpty {
+                    filesList(files: allFiles)
                 }
                 if !turn.content.isEmpty {
                     Text(turn.content)
-                        .font(.system(size: 16))
+                        .font(.system(size: bodyFontSize))
                         .lineSpacing(5)
                         .foregroundStyle(theme.textPrimary)
-                        .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(
-                            theme.bgUserBubble,
-                            in: UnevenRoundedRectangle(
-                                topLeadingRadius: 18,
-                                bottomLeadingRadius: 18,
-                                bottomTrailingRadius: 6,
-                                topTrailingRadius: 18,
-                                style: .continuous
-                            )
-                        )
-                        .overlay(
-                            UnevenRoundedRectangle(
-                                topLeadingRadius: 18,
-                                bottomLeadingRadius: 18,
-                                bottomTrailingRadius: 6,
-                                topTrailingRadius: 18,
-                                style: .continuous
-                            )
-                            .stroke(theme.borderUserBubble, lineWidth: 0.5)
-                        )
+                        .background(theme.bgUserBubble, in: bubbleShape)
+                        .overlay(bubbleShape.strokeBorder(theme.borderUserBubble, lineWidth: OCMetrics.hairline))
                         .contextMenu {
                             Button {
                                 copyText(turn.content)
                             } label: {
                                 Label("复制", systemImage: "doc.on.doc")
                             }
-                            if !turn.id.hasPrefix("local-") {
+                            if canEdit {
                                 Button {
-                                    appState.startEditingTurn(turn)
+                                    appState.beginEditingMessage(id: turn.id, content: turn.content)
                                 } label: {
-                                    Label("编辑并重发", systemImage: "pencil")
+                                    Label("编辑消息", systemImage: "pencil")
                                 }
+                            }
+                            if !isLocal {
                                 Divider()
                                 Button(role: .destructive) {
-                                    Task { await appState.deleteTurn(turn) }
+                                    requestDelete()
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
                             }
                         }
                 }
-                if turn.branchCount > 1 {
-                    BranchPagerView(currentIndex: turn.branchIndex, totalCount: turn.branchCount) { idx in
-                        Task { await appState.switchBranch(for: turn, toIndex: idx) }
+
+                // Visible quiet action bar below every sent user message (no hidden gesture trap)
+                HStack(spacing: 2) {
+                    if turn.branchCount > 1 {
+                        BranchPagerView(currentIndex: turn.branchIndex, totalCount: turn.branchCount) { idx in
+                            Task { await appState.switchBranch(for: turn, toIndex: idx) }
+                        }
+                        .padding(.trailing, 4)
+                    }
+                    if !turn.content.isEmpty {
+                        footerIconButton(copiedFeedback ? "checkmark" : "doc.on.doc", label: "复制") {
+                            copyText(turn.content)
+                        }
+                    }
+                    if canEdit {
+                        footerIconButton("pencil", label: "编辑消息") {
+                            appState.beginEditingMessage(id: turn.id, content: turn.content)
+                        }
+                    }
+                    if !isLocal {
+                        footerIconButton("trash", label: "删除消息") {
+                            requestDelete()
+                        }
                     }
                 }
+                .padding(.top, -2)
             }
         }
     }
 
     // MARK: - Assistant Message (Flat editorial flow)
     private var assistantTurn: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if (turn.reasoning?.isEmpty == false) || !turn.tools.isEmpty {
+        let fileService = appState.files
+        let hasActivity = (turn.reasoning?.isEmpty == false) || !turn.tools.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if hasActivity {
                 ToolActivityView(
                     reasoning: turn.reasoning,
                     reasoningDuration: turn.reasoningDuration,
                     tools: turn.tools,
                     isStreaming: false,
-                    clockTick: appState.clock.fastTick,
+                    clockTick: 0,
                     onOpenWorkspace: {
                         appState.openWorkspace()
                     }
                 )
             }
 
-            if !turn.content.isEmpty {
+            if hasVisibleContent {
                 MarkdownRenderer(
                     content: turn.content,
                     isStreaming: false,
                     codeFontSize: appState.settings.codeFontScale.pointSize,
                     onExpandWidget: { kind, code, title in
                         appState.expandedWidget = ExpandedWidgetPayload(kind: kind, code: code, title: title)
-                    }
+                    },
+                    onSendPrompt: { prompt in
+                        appState.handleWidgetPrompt(prompt)
+                    },
+                    onPreviewImage: { url, title in
+                        appState.previewImage = PreviewImagePayload(url: url, fileId: nil, title: title)
+                    },
+                    imageLoader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
+                    serverBaseURL: appState.currentServerURL
                 )
             }
 
-            if !turn.images.isEmpty {
-                imagesStrip
+            if !allImages.isEmpty {
+                imagesStrip(images: allImages, alignTrailing: false)
             }
 
-            if !turn.files.isEmpty {
-                filesList
+            if !allFiles.isEmpty {
+                filesList(files: allFiles)
             }
 
             if !turn.citations.isEmpty {
@@ -141,14 +279,27 @@ struct MessageTurnView: View {
             }
 
             if let errorMessage = turn.errorMessage, !errorMessage.isEmpty {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 14))
                         .foregroundStyle(theme.statusError)
-                    Text(errorMessage)
+                        .padding(.top, 1)
+                    Text(SignInErrorFormatter.describe(message: errorMessage))
                         .font(.system(size: 13.5))
                         .foregroundStyle(theme.textPrimary)
                         .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    if !appState.isCurrentChatRunning {
+                        Button("重试") {
+                            Task { await appState.regenerateTurn(turn) }
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.statusError)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(theme.bgElevated.opacity(0.85), in: Capsule())
+                        .buttonStyle(OCTactileButtonStyle())
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -156,30 +307,48 @@ struct MessageTurnView: View {
                 .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            assistantFooter
+            if hasVisibleContent || hasActivity || !allImages.isEmpty || !allFiles.isEmpty || turn.errorMessage != nil {
+                assistantFooter
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var imagesStrip: some View {
+    @ViewBuilder
+    private func imagesStrip(images: [MessageImageItem], alignTrailing: Bool) -> some View {
         let fileService = appState.files
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(turn.images) { image in
-                    AuthenticatedImageView(
-                        urlString: image.url,
-                        loader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
-                        maxHeight: 240
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        if alignTrailing && images.count == 1, let single = images.first {
+            imageTile(single, fileService: fileService)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(images) { image in
+                        imageTile(image, fileService: fileService)
+                    }
                 }
             }
         }
     }
 
-    private var filesList: some View {
+    private func imageTile(_ image: MessageImageItem, fileService: FileTransferService) -> some View {
+        let candidateFileId: String? = (image.id.isEmpty || image.id == image.url || image.id.hasPrefix("http")) ? nil : image.id
+        return AuthenticatedImageView(
+            urlString: image.url,
+            loader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
+            maxHeight: 240,
+            fileId: candidateFileId,
+            serverBaseURL: appState.currentServerURL,
+            title: image.alt,
+            onTapImage: { url, tappedTitle in
+                appState.previewImage = PreviewImagePayload(url: url, fileId: candidateFileId, title: tappedTitle ?? image.alt)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func filesList(files: [MessageFileItem]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(turn.files) { file in
+            ForEach(files) { file in
                 FileAttachmentCard(
                     file: file,
                     isLoading: appState.loadingPreviewFileIds.contains(file.id)
@@ -196,23 +365,31 @@ struct MessageTurnView: View {
                 ForEach(Array(turn.citations.enumerated()), id: \.offset) { idx, citation in
                     if let urlString = citation.url, let url = URL(string: urlString) {
                         Link(destination: url) {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Text("\(idx + 1)")
-                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(theme.textMuted)
+                                    .frame(width: 16, height: 16)
+                                    .background(theme.bgTileInset, in: Circle())
                                 Text(citation.title ?? url.host ?? "来源")
                                     .font(.system(size: 12))
                                     .foregroundStyle(theme.link)
                                     .lineLimit(1)
+                                    .frame(maxWidth: 180, alignment: .leading)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
+                            .padding(.leading, 5)
+                            .padding(.trailing, 9)
+                            .padding(.vertical, 4)
                             .background(theme.bgTile, in: Capsule())
                         }
                     }
                 }
             }
         }
+    }
+
+    private var hasUsageMetadata: Bool {
+        (turn.model?.isEmpty == false) || turn.usage != nil || turn.createdAt != nil
     }
 
     private var assistantFooter: some View {
@@ -242,6 +419,7 @@ struct MessageTurnView: View {
                 .foregroundStyle(theme.textMuted)
             }
             .buttonStyle(.plain)
+            .disabled(!hasUsageMetadata)
             .popover(isPresented: $showUsagePopover) {
                 usageDetailPopover
             }
@@ -259,28 +437,34 @@ struct MessageTurnView: View {
             }
 
             HStack(spacing: 2) {
-                footerIconButton(copiedFeedback ? "checkmark" : "doc.on.doc", label: "复制") {
-                    copyText(turn.content)
+                if hasVisibleContent {
+                    footerIconButton(copiedFeedback ? "checkmark" : "doc.on.doc", label: "复制") {
+                        copyText(turn.content)
+                    }
                 }
-                footerIconButton("arrow.clockwise", label: "重新生成") {
-                    Task { await appState.regenerateTurn(turn) }
+                if !appState.isCurrentChatRunning {
+                    footerIconButton("arrow.clockwise", label: "重新生成") {
+                        Task { await appState.regenerateTurn(turn) }
+                    }
                 }
                 Menu {
-                    Menu {
-                        ForEach(QuickTransformMode.allCases, id: \.self) { mode in
-                            Button(mode.label) {
-                                runTransform(mode)
+                    if hasVisibleContent {
+                        Menu {
+                            ForEach(QuickTransformMode.allCases, id: \.self) { mode in
+                                Button(mode.label) {
+                                    runTransform(mode)
+                                }
                             }
+                        } label: {
+                            Label("快速转换", systemImage: "sparkles")
                         }
-                    } label: {
-                        Label("快速转换", systemImage: "sparkles")
+                        ShareLink(item: turn.content) {
+                            Label("分享内容", systemImage: "square.and.arrow.up")
+                        }
+                        Divider()
                     }
-                    ShareLink(item: turn.content) {
-                        Label("分享内容", systemImage: "square.and.arrow.up")
-                    }
-                    Divider()
                     Button(role: .destructive) {
-                        Task { await appState.deleteTurn(turn) }
+                        requestDelete()
                     } label: {
                         Label("删除", systemImage: "trash")
                     }
@@ -325,13 +509,22 @@ struct MessageTurnView: View {
     private func footerIconButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
+                .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(copiedFeedback && icon == "checkmark" ? theme.statusCompleted : theme.textMuted)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    private func requestDelete() {
+        if let onRequestDelete {
+            onRequestDelete(turn)
+        } else {
+            Task { await appState.deleteTurn(turn) }
+        }
     }
 
     private func copyText(_ text: String) {

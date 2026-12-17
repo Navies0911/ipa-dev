@@ -8,11 +8,21 @@ struct StatusIndicator: View {
 
     let bucket: TopicStatusBucket
     let tick: Int
+    let clock: StatusClock?
     var size: CGFloat = 12
 
     init(bucket: TopicStatusBucket, tick: Int = 0, size: CGFloat = 12) {
         self.bucket = bucket
         self.tick = tick
+        self.clock = nil
+        self.size = size
+    }
+
+    /// Reads `clock.fastTick` strictly inside the `.running` branch so static rows never wake at 4 Hz.
+    init(bucket: TopicStatusBucket, clock: StatusClock, size: CGFloat = 12) {
+        self.bucket = bucket
+        self.tick = 0
+        self.clock = clock
         self.size = size
     }
 
@@ -23,7 +33,7 @@ struct StatusIndicator: View {
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(theme.statusAttention)
                 .frame(width: size, height: size)
-                .accessibilityLabel("Needs attention")
+                .accessibilityLabel("待确认")
 
         case .running:
             if reduceMotion {
@@ -31,10 +41,13 @@ struct StatusIndicator: View {
                     .fill(theme.statusRunning)
                     .frame(width: max(6, size * 0.58), height: max(6, size * 0.58))
                     .frame(width: size, height: size)
-                    .accessibilityLabel("Running")
+                    .accessibilityLabel("运行中")
+            } else if let clock {
+                OCClockSpinnerGlyph(clock: clock, size: size, color: theme.statusRunning)
+                    .accessibilityLabel("运行中")
             } else {
                 OCSpinnerGlyph(tick: tick, size: size, color: theme.statusRunning)
-                    .accessibilityLabel("Running")
+                    .accessibilityLabel("运行中")
             }
 
         case .unread:
@@ -42,25 +55,35 @@ struct StatusIndicator: View {
                 .fill(theme.statusCompleted)
                 .frame(width: max(6, size * 0.58), height: max(6, size * 0.58))
                 .frame(width: size, height: size)
-                .accessibilityLabel("Completed, unread")
+                .accessibilityLabel("已完成，未读")
 
         case .failed:
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(theme.statusError)
                 .frame(width: size, height: size)
-                .accessibilityLabel("Failed")
+                .accessibilityLabel("失败")
 
         case .pinned:
             Image(systemName: "pin.fill")
                 .font(.system(size: max(9, size * 0.78), weight: .medium))
                 .foregroundStyle(theme.textMuted)
                 .frame(width: size, height: size)
-                .accessibilityLabel("Pinned")
+                .accessibilityLabel("已置顶")
 
         case .recent:
             EmptyView()
         }
+    }
+}
+
+private struct OCClockSpinnerGlyph: View {
+    let clock: StatusClock
+    let size: CGFloat
+    let color: Color
+
+    var body: some View {
+        OCSpinnerGlyph(tick: clock.fastTick, size: size, color: color)
     }
 }
 

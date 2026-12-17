@@ -44,6 +44,7 @@ struct SearchSheetView: View {
 
                 resultsList
             }
+            .background(theme.bgCanvas.ignoresSafeArea())
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索对话标题与消息内容")
             .onChange(of: query) { _, newValue in
                 scheduleSearch(newValue)
@@ -69,6 +70,8 @@ struct SearchSheetView: View {
                 Section("最近对话") {
                     ForEach(appState.topics.prefix(8)) { topic in
                         topicRow(topic)
+                            .listRowBackground(theme.bgElevated)
+                            .listRowSeparatorTint(theme.divider)
                     }
                 }
             } else {
@@ -76,6 +79,8 @@ struct SearchSheetView: View {
                     Section("对话（\(topicHits.count)）") {
                         ForEach(topicHits) { topic in
                             topicRow(topic)
+                                .listRowBackground(theme.bgElevated)
+                                .listRowSeparatorTint(theme.divider)
                         }
                     }
                 }
@@ -83,9 +88,13 @@ struct SearchSheetView: View {
                     Section("消息（\(messageHits.count)）") {
                         ForEach(messageHits) { hit in
                             messageRow(hit)
+                                .listRowBackground(theme.bgElevated)
+                                .listRowSeparatorTint(theme.divider)
                         }
                     }
                 }
+                let hasVisibleHits = ((scope == .all || scope == .topics) && !topicHits.isEmpty)
+                    || ((scope == .all || scope == .messages) && !messageHits.isEmpty)
                 if isSearching {
                     HStack {
                         Spacer()
@@ -93,12 +102,14 @@ struct SearchSheetView: View {
                         Spacer()
                     }
                     .listRowBackground(Color.clear)
-                } else if topicHits.isEmpty && messageHits.isEmpty {
+                } else if !hasVisibleHits {
                     ContentUnavailableView.search(text: trimmed)
                         .listRowBackground(Color.clear)
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(theme.bgCanvas.ignoresSafeArea())
     }
 
     private func topicRow(_ topic: TopicItem) -> some View {

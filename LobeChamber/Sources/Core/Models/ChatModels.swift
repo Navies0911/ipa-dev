@@ -119,12 +119,12 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
             return t
         }
         if slug == "inbox" {
-            return "Inbox"
+            return "默认助手"
         }
         if let s = slug?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
             return s
         }
-        return "Assistant"
+        return "助手"
     }
 
     init(
@@ -251,7 +251,7 @@ struct TopicItem: Codable, Hashable, Sendable, Identifiable {
 
     var displayTitle: String {
         let trimmed = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "New Chat" : trimmed
+        return trimmed.isEmpty ? "新对话" : trimmed
     }
 
     init(
@@ -1012,6 +1012,8 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
     var branchIndex: Int
     var branchCount: Int
     var parentId: String?
+    var exportedFiles: [MessageFileItem]
+    var exportedImages: [MessageImageItem]
 
     init(
         id: String,
@@ -1032,7 +1034,9 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
         branchHolderId: String? = nil,
         branchIndex: Int = 0,
         branchCount: Int = 1,
-        parentId: String? = nil
+        parentId: String? = nil,
+        exportedFiles: [MessageFileItem] = [],
+        exportedImages: [MessageImageItem] = []
     ) {
         self.id = id
         self.role = role
@@ -1053,6 +1057,8 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
         self.branchIndex = branchIndex
         self.branchCount = branchCount
         self.parentId = parentId
+        self.exportedFiles = exportedFiles
+        self.exportedImages = exportedImages
     }
 }
 

@@ -4,6 +4,8 @@ final class TRPCClient: Sendable {
     let sessionStore: SessionStore
     let urlSession: URLSession
 
+    private static let retryBaseDelaysSeconds: [Double] = [0.4, 1.0, 2.2]
+
     init(sessionStore: SessionStore, urlSession: URLSession? = nil) {
         self.sessionStore = sessionStore
         if let urlSession {
@@ -14,8 +16,11 @@ final class TRPCClient: Sendable {
             config.httpCookieAcceptPolicy = .never
             config.httpCookieStorage = nil
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.timeoutIntervalForRequest = 60
-            config.timeoutIntervalForResource = 300
+            config.httpMaximumConnectionsPerHost = 2
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 30
+            config.timeoutIntervalForResource = 120
+            config.tlsMinimumSupportedProtocolVersion = .TLSv12
             self.urlSession = URLSession(configuration: config)
         }
     }
@@ -75,6 +80,7 @@ final class TRPCClient: Sendable {
         var request = URLRequest(url: resolvedURL)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
         // Explicitly omit Origin header so Better-Auth CSRF accepts native requests.
 
@@ -128,23 +134,102 @@ final class TRPCClient: Sendable {
 
     static func percentEncodeQueryValue(_ string: String) -> String {
         var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&+=?#/")
+        allowed.remove(charactersIn: "&+=?#/:,")
         return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
     }
 
-    private func execute(request: URLRequest, procedure: String) async throws -> JSONValue {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await urlSession.data(for: request)
-        } catch let urlError as URLError {
-            if urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost || urlError.code == .dataNotAllowed {
-                throw APIError.offline
-            }
-            throw APIError.networkError(urlError.localizedDescription)
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
+    /// Returns true when a transport failure is safe and worthwhile to retry.
+    /// Non-idempotent requests (POST/PUT/etc.) only retry pre-connect / TLS handshake failures
+    /// where the request body could not have been delivered, preventing double-submission.
+    static func isRetryable(error: Error, isIdempotent: Bool) -> Bool {
+        guard !(error is CancellationError) else { return false }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .secureConnectionFailed, .cannotConnectToHost:
+            return true
+        case .networkConnectionLost, .timedOut, .cannotFindHost, .dnsLookupFailed:
+            return isIdempotent
+        default:
+            return false
         }
+    }
+
+    static func mapNetworkError(_ error: Error) -> APIError {
+        if let apiError = error as? APIError {
+            return apiError
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .dataNotAllowed:
+                return .offline
+            case .secureConnectionFailed:
+                return .networkError("TLS 安全连接失败（握手被中断，-1200），请检查服务器 HTTPS 或网络环境后重试。")
+            case .networkConnectionLost:
+                return .networkError("网络连接已中断（-1005），请重试。")
+            case .cannotConnectToHost:
+                return .networkError("无法连接到服务器（-1004），请检查服务器地址或网络后重试。")
+            case .timedOut:
+                return .networkError("网络请求超时（-1001），请稍后重试。")
+            case .cannotFindHost, .dnsLookupFailed:
+                return .networkError("无法解析服务器域名（\(urlError.code.rawValue)），请检查地址或 DNS 设置。")
+            default:
+                return .networkError(urlError.localizedDescription)
+            }
+        }
+        return .networkError(error.localizedDescription)
+    }
+
+    static func performData(
+        _ request: URLRequest,
+        using urlSession: URLSession,
+        isIdempotent: Bool,
+        category: String = "net",
+        label: String = ""
+    ) async throws -> (Data, URLResponse) {
+        let maxAttempts = retryBaseDelaysSeconds.count + 1
+        var attempt = 0
+        let host = request.url?.host ?? "unknown"
+        let tag = label.isEmpty ? (request.url?.path ?? "/") : label
+
+        while true {
+            do {
+                return try await urlSession.data(for: request)
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
+                }
+                if let urlError = error as? URLError, urlError.code == .cancelled {
+                    throw CancellationError()
+                }
+                let codeStr = (error as? URLError).map { String($0.code.rawValue) } ?? "other"
+                let canRetry = attempt < retryBaseDelaysSeconds.count
+                    && isRetryable(error: error, isIdempotent: isIdempotent)
+                await DiagnosticsLogger.shared.log(
+                    category,
+                    "\(tag) transport error (code \(codeStr), attempt \(attempt + 1)/\(maxAttempts), retry=\(canRetry)) host=\(host)"
+                )
+                guard canRetry else {
+                    throw mapNetworkError(error)
+                }
+                let baseDelay = retryBaseDelaysSeconds[attempt]
+                let jitter = Double.random(in: 0...(baseDelay * 0.25))
+                let delayNs = UInt64((baseDelay + jitter) * 1_000_000_000)
+                attempt += 1
+                try await Task.sleep(nanoseconds: delayNs)
+            }
+        }
+    }
+
+    private func execute(request: URLRequest, procedure: String) async throws -> JSONValue {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        let isIdempotent = (method == "GET" || method == "HEAD" || method == "OPTIONS")
+        let (data, response) = try await Self.performData(
+            request,
+            using: urlSession,
+            isIdempotent: isIdempotent,
+            category: "tRPC",
+            label: procedure
+        )
 
         await captureCookies(from: response)
 

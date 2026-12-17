@@ -44,11 +44,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           else
-            VER="1.0.0-dev.${GITHUB_RUN_NUMBER}"
+            VER="1.1.0-dev.${GITHUB_RUN_NUMBER}"
           fi
           SHORT_VER="$(echo "${VER}" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
           if [[ -z "${SHORT_VER}" ]]; then
-            SHORT_VER="1.0.0"
+            SHORT_VER="1.1.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"
@@ -79,7 +79,7 @@ jobs:
           xcodegen --version
 
       - name: Fetch pinned offline KaTeX & Mermaid assets
-        run: bash scripts/fetch-web-assets.sh
+        run: bash scripts/fetch-web-assets.sh --strict
 
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
@@ -190,12 +190,13 @@ jobs:
           fi
           echo "Verified Assets.car and AppIcon entries."
 
-          # Check WebAssets folder presence
-          if [[ -f "${APP_PATH}/WebAssets/katex.min.js" ]]; then
-            echo "Offline WebAssets bundled (KaTeX + Mermaid)."
-          else
-            echo "::warning::Offline WebAssets not present; app will use built-in fallback renderer."
-          fi
+          # Verify offline WebAssets bundle (KaTeX + Mermaid + woff2 fonts)
+          test -s "${APP_PATH}/WebAssets/katex.min.js"
+          test -s "${APP_PATH}/WebAssets/katex.min.css"
+          test -s "${APP_PATH}/WebAssets/mermaid.min.js"
+          FONT_COUNT="$(find "${APP_PATH}/WebAssets/fonts" -maxdepth 1 -type f -name '*.woff2' 2>/dev/null | wc -l | tr -d ' ')"
+          test "${FONT_COUNT}" -ge 1
+          echo "Verified offline WebAssets (KaTeX + Mermaid + ${FONT_COUNT} woff2 fonts)."
 
           # Assemble Payload/<App>.app and zip preserving symlinks (-y)
           rm -rf dist && mkdir -p dist/Payload

@@ -38,7 +38,7 @@ struct WebLoginSheet: View {
     }
 
     private var hostLabel: String {
-        targetURL?.host ?? "Sign In"
+        targetURL?.host ?? "登录"
     }
 
     var body: some View {
@@ -82,9 +82,9 @@ struct WebLoginSheet: View {
                     .ignoresSafeArea(edges: .bottom)
                 } else {
                     ContentUnavailableView(
-                        "Invalid Server URL",
+                        "服务器地址无效",
                         systemImage: "network.slash",
-                        description: Text("Enter a valid server address before continuing in the browser.")
+                        description: Text("请先输入有效的服务器地址。")
                     )
                 }
             }
@@ -92,7 +92,7 @@ struct WebLoginSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { onCancel() }
+                    Button("取消") { onCancel() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
@@ -101,9 +101,9 @@ struct WebLoginSheet: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .accessibilityLabel("Reload page")
+                    .accessibilityLabel("重新加载")
 
-                    Button("Use Session") {
+                    Button("使用当前会话") {
                         OCHaptics.selection()
                         captureToken = UUID()
                     }
@@ -146,8 +146,11 @@ private struct WebLoginRepresentable: UIViewRepresentable {
         context.coordinator.lastCaptureToken = captureToken
         context.coordinator.observe(webView: webView)
         context.coordinator.snapshotInitialSessionTokens(from: webView)
+        config.websiteDataStore.httpCookieStore.add(context.coordinator)
 
-        webView.load(URLRequest(url: targetURL))
+        var request = URLRequest(url: targetURL)
+        request.assumesHTTP3Capable = false
+        webView.load(request)
         return webView
     }
 
@@ -161,7 +164,9 @@ private struct WebLoginRepresentable: UIViewRepresentable {
             if webView.url != nil {
                 webView.reload()
             } else {
-                webView.load(URLRequest(url: targetURL))
+                var request = URLRequest(url: targetURL)
+                request.assumesHTTP3Capable = false
+                webView.load(request)
             }
         }
 
@@ -172,13 +177,14 @@ private struct WebLoginRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.configuration.websiteDataStore.httpCookieStore.remove(coordinator)
         coordinator.invalidateObservations()
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         let targetHost: String
         var onProgress: (Double, Bool) -> Void
         var onError: (String?) -> Void
@@ -189,6 +195,7 @@ private struct WebLoginRepresentable: UIViewRepresentable {
         private var progressObservation: NSKeyValueObservation?
         private var loadingObservation: NSKeyValueObservation?
         private var initialSessionTokens: Set<String> = []
+        private var didSnapshotInitial = false
         private var didCapture = false
 
         private static let sessionCookieNames: Set<String> = [
@@ -236,18 +243,28 @@ private struct WebLoginRepresentable: UIViewRepresentable {
                     .filter { Self.sessionCookieNames.contains($0.name.lowercased()) }
                     .map(\.value)
                 self.initialSessionTokens = Set(tokens)
+                self.didSnapshotInitial = true
             }
         }
 
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            guard didSnapshotInitial, !didCapture else { return }
+            captureCookies(from: cookieStore, force: false)
+        }
+
         func captureCookies(from webView: WKWebView, force: Bool) {
+            captureCookies(from: webView.configuration.websiteDataStore.httpCookieStore, force: force)
+        }
+
+        func captureCookies(from cookieStore: WKHTTPCookieStore, force: Bool) {
             guard force || !didCapture else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            cookieStore.getAllCookies { [weak self] cookies in
                 guard let self else { return }
                 let matching = self.matchingCookies(from: cookies)
                 guard !matching.isEmpty else {
                     if force {
                         DispatchQueue.main.async {
-                            self.onError("No session cookies found yet. Finish signing in, then tap Use Session.")
+                            self.onError("暂未检测到会话 Cookie，请完成登录后点击「使用当前会话」。")
                         }
                     }
                     return
@@ -308,7 +325,9 @@ private struct WebLoginRepresentable: UIViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             if navigationAction.targetFrame == nil {
-                webView.load(navigationAction.request)
+                var request = navigationAction.request
+                request.assumesHTTP3Capable = false
+                webView.load(request)
             }
             return nil
         }

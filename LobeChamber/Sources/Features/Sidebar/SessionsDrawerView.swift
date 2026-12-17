@@ -8,6 +8,9 @@ struct SessionsDrawerView: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var isDevicesExpanded: Bool = true
     @State private var isUnassignedCollapsed: Bool = false
+    @State private var renamingTopic: TopicItem?
+    @State private var renameText: String = ""
+    @State private var deletingTopic: TopicItem?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,23 +23,57 @@ struct SessionsDrawerView: View {
                 .padding(.bottom, 10)
             modePickerRow
             topicListScroll
-            Divider().overlay(theme.divider)
+            OCHairline()
             drawerFooter
         }
         .background(theme.bgSidebar.ignoresSafeArea())
+        .alert("重命名对话", isPresented: Binding(
+            get: { renamingTopic != nil },
+            set: { if !$0 { renamingTopic = nil } }
+        )) {
+            TextField("输入新标题", text: $renameText)
+            Button("取消", role: .cancel) { renamingTopic = nil }
+            Button("保存") {
+                if let target = renamingTopic {
+                    let next = renameText
+                    renamingTopic = nil
+                    Task { await appState.renameTopic(topicId: target.id, newTitle: next, isManual: true) }
+                }
+            }
+        }
+        .confirmationDialog(
+            "确定删除此对话？",
+            isPresented: Binding(
+                get: { deletingTopic != nil },
+                set: { if !$0 { deletingTopic = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除对话", role: .destructive) {
+                if let target = deletingTopic {
+                    deletingTopic = nil
+                    Task { await appState.deleteTopic(topicId: target.id) }
+                }
+            }
+            Button("取消", role: .cancel) { deletingTopic = nil }
+        } message: {
+            Text(deletingTopic?.displayTitle ?? "")
+        }
     }
 
     // MARK: - 56pt Header
     private var headerBar: some View {
-        MobileHeaderBar {
+        MobileHeaderBar(backgroundColor: theme.bgSidebar, showDivider: false) {
             HStack(spacing: 8) {
-                BrandMark(size: 24)
+                BrandMark(size: 22)
+                    .foregroundStyle(theme.accentPrimary)
                 Text("LobeChamber")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15.5, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
             }
+            .padding(.leading, 2)
         } center: {
             EmptyView()
         } trailing: {
@@ -164,7 +201,7 @@ struct SessionsDrawerView: View {
                         recentSubgroupedRows(section.items)
                     } else {
                         ForEach(section.items) { topic in
-                            SessionRowView(appState: appState, topic: topic, showProjectPill: true)
+                            sessionRow(topic, showProjectPill: true)
                         }
                     }
                 }
@@ -184,8 +221,11 @@ struct SessionsDrawerView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(bucketCaptionColor(section.bucket))
                 Text("\(section.items.count)")
-                    .font(.system(size: 12).monospacedDigit())
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(theme.bgTileInset, in: Capsule())
                 Spacer()
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                     .font(.system(size: 10.5, weight: .medium))
@@ -209,7 +249,7 @@ struct SessionsDrawerView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 2)
             ForEach(group.items) { topic in
-                SessionRowView(appState: appState, topic: topic, showProjectPill: true)
+                sessionRow(topic, showProjectPill: true)
             }
         }
     }
@@ -228,7 +268,7 @@ struct SessionsDrawerView: View {
                 let dots = TopicGrouping.activityDots(for: pTopics, liveRuns: appState.liveRuns)
 
                 projectHeader(project: project, count: pTopics.count, dots: dots, isCollapsed: isCollapsed)
-                    .padding(.top, 14)
+                    .padding(.top, project.id == appState.projects.first?.id ? 6 : 14)
 
                 if !isCollapsed {
                     if pTopics.isEmpty {
@@ -239,7 +279,7 @@ struct SessionsDrawerView: View {
                             .padding(.vertical, 6)
                     } else {
                         ForEach(pTopics) { topic in
-                            SessionRowView(appState: appState, topic: topic, showProjectPill: false)
+                            sessionRow(topic, showProjectPill: false)
                         }
                     }
                 }
@@ -259,10 +299,13 @@ struct SessionsDrawerView: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(theme.textMuted)
                         Text("\(unassigned.count)")
-                            .font(.system(size: 12).monospacedDigit())
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(theme.textMuted)
-                        if isUnassignedCollapsed {
-                            activityDotsView(dots)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(theme.bgTileInset, in: Capsule())
+                        if isUnassignedCollapsed && !dots.isEmpty {
+                            OCActivityDots(dots: dots)
                         }
                         Spacer()
                         Image(systemName: isUnassignedCollapsed ? "chevron.right" : "chevron.down")
@@ -278,7 +321,7 @@ struct SessionsDrawerView: View {
 
                 if !isUnassignedCollapsed {
                     ForEach(unassigned) { topic in
-                        SessionRowView(appState: appState, topic: topic, showProjectPill: false)
+                        sessionRow(topic, showProjectPill: false)
                     }
                 }
             }
@@ -294,6 +337,10 @@ struct SessionsDrawerView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                        .frame(width: 10)
                     Image(systemName: "folder")
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.textSecondary)
@@ -302,10 +349,13 @@ struct SessionsDrawerView: View {
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Text("\(count)")
-                        .font(.system(size: 12).monospacedDigit())
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(theme.bgTileInset, in: Capsule())
                     if isCollapsed && !dots.isEmpty {
-                        activityDotsView(dots)
+                        OCActivityDots(dots: dots)
                     }
                     Spacer(minLength: 4)
                 }
@@ -346,26 +396,27 @@ struct SessionsDrawerView: View {
         }
     }
 
-    private func activityDotsView(_ dots: ProjectActivityDots) -> some View {
-        HStack(spacing: 3) {
-            if dots.hasAttention {
-                Circle().fill(theme.statusAttention).frame(width: 5, height: 5)
+    private func sessionRow(_ topic: TopicItem, showProjectPill: Bool) -> some View {
+        SessionRowView(
+            appState: appState,
+            topic: topic,
+            showProjectPill: showProjectPill,
+            onRequestRename: { target in
+                renameText = target.title ?? ""
+                renamingTopic = target
+            },
+            onRequestDelete: { target in
+                deletingTopic = target
             }
-            if dots.hasRunning {
-                Circle().fill(theme.statusRunning).frame(width: 5, height: 5)
-            }
-            if dots.hasUnread {
-                Circle().fill(theme.statusCompleted).frame(width: 5, height: 5)
-            }
-            if dots.hasFailed {
-                Circle().fill(theme.statusError).frame(width: 5, height: 5)
-            }
-        }
+        )
     }
 
     // MARK: - Compact Collapsible Devices Section
     private var devicesSection: some View {
         VStack(alignment: .leading, spacing: 2) {
+            OCHairline()
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
             Button {
                 withAnimation(OCMotion.layout) { isDevicesExpanded.toggle() }
             } label: {
@@ -411,9 +462,11 @@ struct SessionsDrawerView: View {
                             appState.openWorkspace(for: device.deviceId)
                         } label: {
                             HStack(spacing: 8) {
-                                Circle()
-                                    .fill(device.online ? theme.statusCompleted : theme.textSeparator)
-                                    .frame(width: 7, height: 7)
+                                OCStatusDot(
+                                    color: device.online ? theme.statusCompleted : theme.textSeparator,
+                                    size: 7,
+                                    isHollow: !device.online
+                                )
                                 Text(device.displayName)
                                     .font(.system(size: 13.5))
                                     .foregroundStyle(device.online ? theme.textPrimary : theme.textMuted)
@@ -421,16 +474,22 @@ struct SessionsDrawerView: View {
                                 Spacer()
                                 if device.online {
                                     Text("在线")
-                                        .font(.system(size: 11.5))
+                                        .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(theme.statusCompleted)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(theme.statusCompletedBg, in: Capsule())
                                 } else {
                                     Text(Formatters.relativeTime(device.lastSeen))
                                         .font(.system(size: 11.5).monospacedDigit())
                                         .foregroundStyle(theme.textMuted)
                                 }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(theme.textSeparator)
                             }
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 38)
+                            .frame(minHeight: 40)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -443,35 +502,58 @@ struct SessionsDrawerView: View {
     // MARK: - Drawer Footer (Agent switcher + Tools Hub + Context/Memory)
     private var drawerFooter: some View {
         HStack(spacing: 6) {
-            Menu {
-                ForEach(appState.agents) { agent in
-                    Button {
-                        appState.activeAgentId = agent.id
-                        appState.startNewChat()
-                    } label: {
-                        if appState.activeAgent?.id == agent.id {
-                            Label(agent.displayTitle, systemImage: "checkmark")
+            if appState.agents.isEmpty {
+                Button {
+                    Task { await appState.refreshWorkspaceData(silent: false) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if appState.isRefreshing {
+                            ProgressView().scaleEffect(0.65).frame(width: 14, height: 14)
                         } else {
-                            Text(agent.displayTitle)
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12))
+                        }
+                        Text(appState.isRefreshing ? "加载助手…" : "重载助手")
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 38)
+                    .ocSurfaceButton(cornerRadius: 12)
+                }
+                .buttonStyle(OCTactileButtonStyle())
+            } else {
+                Menu {
+                    ForEach(appState.agents) { agent in
+                        Button {
+                            appState.activeAgentId = agent.id
+                            appState.startNewChat()
+                        } label: {
+                            if appState.activeAgent?.id == agent.id {
+                                Label(agent.displayTitle, systemImage: "checkmark")
+                            } else {
+                                Text(agent.displayTitle)
+                            }
                         }
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.circle")
+                            .font(.system(size: 15))
+                            .foregroundStyle(theme.textSecondary)
+                        Text(appState.activeAgent?.displayTitle ?? "助手")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.textMuted)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 38)
+                    .ocSurfaceButton(cornerRadius: 12)
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "person.crop.circle")
-                        .font(.system(size: 15))
-                        .foregroundStyle(theme.textSecondary)
-                    Text(appState.activeAgent?.displayTitle ?? "助手")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
-                        .foregroundStyle(theme.textMuted)
-                }
-                .padding(.horizontal, 10)
-                .frame(minHeight: 36)
-                .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             Spacer(minLength: 4)
@@ -572,7 +654,7 @@ struct SessionsDrawerView: View {
         var result: [DateBucket] = []
         if !today.isEmpty { result.append(DateBucket(label: "今天", items: today)) }
         if !yesterday.isEmpty { result.append(DateBucket(label: "昨天", items: yesterday)) }
-        if !week.isEmpty { result.append(DateBucket(label: "7天内", items: week)) }
+        if !week.isEmpty { result.append(DateBucket(label: "7 天内", items: week)) }
         if !older.isEmpty { result.append(DateBucket(label: "更早", items: older)) }
         return result
     }

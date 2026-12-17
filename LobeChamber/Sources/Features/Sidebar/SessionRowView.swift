@@ -4,11 +4,10 @@ struct SessionRowView: View {
     @Bindable var appState: AppState
     let topic: TopicItem
     let showProjectPill: Bool
+    var onRequestRename: ((TopicItem) -> Void)? = nil
+    var onRequestDelete: ((TopicItem) -> Void)? = nil
 
     @Environment(\.appTheme) private var theme
-    @State private var isRenamePresented: Bool = false
-    @State private var renameText: String = ""
-    @State private var isDeleteConfirmPresented: Bool = false
 
     private var liveRun: LiveRunState? {
         appState.liveRuns[topic.id]
@@ -45,12 +44,41 @@ struct SessionRowView: View {
     }
 
     var body: some View {
-        Button {
-            Task { await appState.selectTopic(topicId: topic.id) }
-        } label: {
-            rowContent
+        HStack(spacing: 6) {
+            Button {
+                Task { await appState.selectTopic(topicId: topic.id) }
+            } label: {
+                rowMainContent
+            }
+            .buttonStyle(.plain)
+
+            if isRunning {
+                Button {
+                    Task { await appState.stopRun(key: topic.id) }
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(OCTactileButtonStyle(pressedScale: 0.9))
+                .accessibilityLabel("停止运行")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .background(rowBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(alignment: .leading) {
+            if isSelected {
+                Capsule(style: .continuous)
+                    .fill(theme.accentPrimary)
+                    .frame(width: 2.5, height: 20)
+                    .padding(.leading, 3)
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if !isDraft {
                 if bucket == .unread {
@@ -71,13 +99,13 @@ struct SessionRowView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                isDeleteConfirmPresented = true
+                onRequestDelete?(topic)
             } label: {
                 Label("删除", systemImage: "trash")
             }
             if !isDraft {
                 Button {
-                    beginRename()
+                    onRequestRename?(topic)
                 } label: {
                     Label("重命名", systemImage: "pencil")
                 }
@@ -85,24 +113,16 @@ struct SessionRowView: View {
             }
         }
         .contextMenu { contextMenuItems }
-        .alert("重命名对话", isPresented: $isRenamePresented) {
-            TextField("输入新标题", text: $renameText)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                Task { await appState.renameTopic(topicId: topic.id, newTitle: renameText, isManual: true) }
-            }
-        }
-        .confirmationDialog("确定删除此对话？", isPresented: $isDeleteConfirmPresented, titleVisibility: .visible) {
-            Button("删除对话", role: .destructive) {
-                Task { await appState.deleteTopic(topicId: topic.id) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(topic.displayTitle)
-        }
     }
 
-    private var rowContent: some View {
+    private var rowBackground: Color {
+        if isSelected { return theme.selectionFill }
+        if bucket == .attention { return theme.statusAttentionBg.opacity(0.6) }
+        if isRunning { return theme.statusRunningBg.opacity(0.42) }
+        return Color.clear
+    }
+
+    private var rowMainContent: some View {
         HStack(spacing: 10) {
             leadingGlyph
             VStack(alignment: .leading, spacing: 3) {
@@ -123,34 +143,16 @@ struct SessionRowView: View {
                     subtitleRow
                 }
             }
-            if isRunning {
-                Button {
-                    Task { await appState.stopRun(key: topic.id) }
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(theme.textSecondary)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("停止运行")
-            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(minHeight: 44)
-        .background(
-            isSelected ? theme.selectionFill : Color.clear,
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 
     @ViewBuilder
     private var leadingGlyph: some View {
-        // Single state indicator per row
+        // Single state indicator per row; only read fastTick when actively running
         if bucket != .recent {
-            StatusIndicator(bucket: bucket, tick: appState.clock.fastTick, size: 12)
+            StatusIndicator(bucket: bucket, tick: isRunning ? appState.clock.fastTick : 0, size: 12)
                 .frame(width: 14, height: 14)
         }
     }
@@ -218,7 +220,7 @@ struct SessionRowView: View {
                 Label(topic.favorite ? "取消置顶" : "置顶", systemImage: topic.favorite ? "pin.slash" : "pin")
             }
             Button {
-                beginRename()
+                onRequestRename?(topic)
             } label: {
                 Label("重命名", systemImage: "pencil")
             }
@@ -249,14 +251,9 @@ struct SessionRowView: View {
             Divider()
         }
         Button(role: .destructive) {
-            isDeleteConfirmPresented = true
+            onRequestDelete?(topic)
         } label: {
             Label("删除", systemImage: "trash")
         }
-    }
-
-    private func beginRename() {
-        renameText = topic.title ?? ""
-        isRenamePresented = true
     }
 }

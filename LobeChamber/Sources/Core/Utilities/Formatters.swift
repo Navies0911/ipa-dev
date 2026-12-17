@@ -5,8 +5,8 @@ enum Formatters {
 
     private static let shortDateFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "MMM d"
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M 月 d 日"
         return f
     }()
 
@@ -14,22 +14,22 @@ enum Formatters {
         guard let date else { return "" }
         let diff = now.timeIntervalSince(date)
         if diff < 45 {
-            return "now"
+            return "刚刚"
         }
         let seconds = Int(diff)
         if seconds < 3600 {
-            return "\(max(1, seconds / 60))m"
+            return "\(max(1, seconds / 60)) 分钟前"
         }
         if seconds < 86_400 {
-            return "\(seconds / 3600)h"
+            return "\(seconds / 3600) 小时前"
         }
         let calendar = Calendar.current
         if calendar.isDate(date, inSameDayAs: calendar.date(byAdding: .day, value: -1, to: now) ?? now) {
-            return "Yesterday"
+            return "昨天"
         }
         let days = seconds / 86_400
         if days < 7 {
-            return "\(days)d"
+            return "\(days) 天前"
         }
         lock.lock()
         defer { lock.unlock() }

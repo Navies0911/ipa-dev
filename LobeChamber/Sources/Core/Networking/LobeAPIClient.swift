@@ -177,7 +177,7 @@ enum QuickTransformMode: String, Sendable, CaseIterable {
         switch self {
         case .summarize: return "速读摘要"
         case .translateZh: return "译为中文"
-        case .translateEn: return "Translate to EN"
+        case .translateEn: return "译为英文"
         case .actionItems: return "提取待办"
         }
     }
@@ -249,10 +249,11 @@ final class LobeAPIClient: Sendable {
         let enabledProviderIds = Set(enabledProviders.compactMap { $0["id"]?.stringValue }.filter { !$0.isEmpty })
         let rawModels = raw["enabledAiModels"]?.arrayValue ?? []
 
-        // Strictly filter enabledAiModels by enabledAiProviders so unenabled built-in models are excluded.
+        // Strictly filter enabledAiModels by enabledAiProviders when non-empty so unenabled built-in models are excluded.
+        // Fall back to the returned list only when enabledAiProviders itself is empty (matching web behavior).
         let filteredValues: [JSONValue]
         if enabledProviderIds.isEmpty {
-            filteredValues = []
+            filteredValues = rawModels
         } else {
             filteredValues = rawModels.filter { item in
                 guard let pid = item["providerId"]?.stringValue else { return false }
@@ -490,10 +491,20 @@ final class LobeAPIClient: Sendable {
         }
     }
 
-    func updateMessage(id: String, content: String, agentId: String, topicId: String?) async throws {
+    func updateMessage(
+        id: String,
+        content: String,
+        agentId: String,
+        topicId: String?,
+        clearEditorData: Bool = false
+    ) async throws {
+        var valueObj: [String: JSONValue] = ["content": .string(content)]
+        if clearEditorData {
+            valueObj["editorData"] = .null
+        }
         var payload: [String: JSONValue] = [
             "id": .string(id),
-            "value": .object(["content": .string(content)]),
+            "value": .object(valueObj),
             "agentId": .string(agentId),
         ]
         if let topicId, !topicId.isEmpty { payload["topicId"] = .string(topicId) }
@@ -1380,18 +1391,13 @@ final class LobeAPIClient: Sendable {
         ])
         request.httpBody = try JSONEncoder().encode(body)
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await trpc.urlSession.data(for: request)
-        } catch let urlError as URLError {
-            if urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost {
-                throw APIError.offline
-            }
-            throw APIError.networkError(urlError.localizedDescription)
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
-        }
+        let (data, response) = try await TRPCClient.performData(
+            request,
+            using: trpc.urlSession,
+            isIdempotent: false,
+            category: "chat",
+            label: "/webapi/chat/\(encodedProvider)"
+        )
 
         await trpc.captureCookies(from: response)
 

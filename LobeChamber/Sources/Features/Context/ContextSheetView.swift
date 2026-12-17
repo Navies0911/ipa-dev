@@ -52,6 +52,7 @@ struct ContextSheetView: View {
                     memoriesList
                 }
             }
+            .background(theme.bgCanvas.ignoresSafeArea())
             .navigationTitle("知识与记忆")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -93,6 +94,8 @@ struct ContextSheetView: View {
                         .padding(.vertical, 2)
                     }
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
             }
 
             Section("最近文件") {
@@ -103,9 +106,12 @@ struct ContextSheetView: View {
                 } else {
                     ForEach(recentFiles) { file in
                         Button {
-                            dismiss()
                             let msgFile = MessageFileItem(id: file.id, name: file.name, url: file.url, fileType: file.fileType, size: file.size)
-                            Task { await appState.previewAttachment(msgFile) }
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(320))
+                                await appState.previewAttachment(msgFile)
+                            }
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "doc")
@@ -134,7 +140,11 @@ struct ContextSheetView: View {
                     }
                 }
             }
+            .listRowBackground(theme.bgElevated)
+            .listRowSeparatorTint(theme.divider)
         }
+        .scrollContentBackground(.hidden)
+        .background(theme.bgCanvas.ignoresSafeArea())
         .refreshable { await loadAll() }
     }
 
@@ -174,9 +184,13 @@ struct ContextSheetView: View {
                             }
                         }
                     }
+                    .listRowBackground(theme.bgElevated)
+                    .listRowSeparatorTint(theme.divider)
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(theme.bgCanvas.ignoresSafeArea())
         .refreshable { await loadAll() }
     }
 
@@ -238,11 +252,11 @@ struct ContextSheetView: View {
 
     private func memoryKindLabel(_ kind: String) -> String {
         switch kind.lowercased() {
-        case "context": return "上下文 (Context)"
-        case "experience": return "经验 (Experience)"
-        case "preference": return "偏好 (Preference)"
-        case "activity": return "活动 (Activity)"
-        case "identity": return "身份 (Identity)"
+        case "context": return "上下文"
+        case "experience": return "经验"
+        case "preference": return "偏好"
+        case "activity": return "活动"
+        case "identity": return "身份"
         default: return kind.capitalized
         }
     }

@@ -38,11 +38,16 @@ struct ContextUsageSheet: View {
                         LabeledContent("累计费用", value: String(format: "$%.4f", cost))
                     }
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
 
                 Section("执行环境与工具") {
                     Button {
                         dismiss()
-                        appState.isCapabilitySheetPresented = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            appState.isCapabilitySheetPresented = true
+                        }
                     } label: {
                         LabeledContent("执行位置") {
                             Text(appState.activeTopicDevice?.displayName ?? "云端 · LobeHub")
@@ -51,7 +56,10 @@ struct ContextUsageSheet: View {
                     }
                     Button {
                         dismiss()
-                        appState.isToolsHubPresented = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            appState.isToolsHubPresented = true
+                        }
                     } label: {
                         LabeledContent("已启用工具") {
                             Text("\(appState.enabledToolBadgeCount) 已固定 · \(appState.totalConnectorToolCount) 可用")
@@ -60,7 +68,10 @@ struct ContextUsageSheet: View {
                     }
                     Button {
                         dismiss()
-                        appState.isContextSheetPresented = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            appState.isContextSheetPresented = true
+                        }
                     } label: {
                         LabeledContent("知识库与长期记忆") {
                             Text("查看")
@@ -68,6 +79,8 @@ struct ContextUsageSheet: View {
                         }
                     }
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
 
                 if !exportedFiles.isEmpty {
                     Section("本对话文件") {
@@ -77,13 +90,20 @@ struct ContextUsageSheet: View {
                                 isLoading: appState.loadingPreviewFileIds.contains(file.id)
                             ) {
                                 dismiss()
-                                Task { await appState.previewAttachment(file) }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(320))
+                                    await appState.previewAttachment(file)
+                                }
                             }
-                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                         }
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
             .navigationTitle("上下文与用量")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

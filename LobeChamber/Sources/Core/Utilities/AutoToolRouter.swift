@@ -24,6 +24,24 @@ struct SlashCommand: Hashable, Sendable, Identifiable {
 }
 
 enum AutoToolRouter {
+    /// Optional mobile-first instruction appended when the user toggles visual mode.
+    /// Produces self-contained responsive cards (360px-700px) compatible with standard host CSS variables.
+    static let visualModeSystemHint = """
+    ## 内嵌可视化与交互卡片规范
+
+    当前对话界面支持在正文中直接渲染可交互 HTML 卡片、SVG 图解与 Mermaid 流程图。
+
+    - **何时使用**：讲解系统架构、工作流阶段、方案对比、核心指标 KPI、公式/成本/耗时估算、参数敏感度或分步指引时，可穿插 1 个精炼的内嵌卡片；日常闲聊、简短问答或纯代码讲解请直接使用简洁 Markdown。
+    - **格式要求**：
+      - 使用 ```html 代码块，以 `<!DOCTYPE html>` 开头、以 `</html>` 结尾，单文件自包含（HTML + CSS + 内联 SVG + 原生 JS），优先避免依赖外链脚本或字体。
+      - 按移动端到桌面端对话列宽（360px–700px）响应式自适应排版，严禁使用固定 `min-width >= 600px`、`100vh` 全屏锁死、页面顶栏导航或营销大图；宽表/多列网格请自动换行或提供 `overflow-x: auto`。
+    - **主题与交互**：
+      - 优先使用宿主注入的 CSS 变量：`var(--bg-card)`、`var(--bg-subtle)`、`var(--bg-pill)`、`var(--border)`、`var(--border-strong)`、`var(--text-primary)`、`var(--text-secondary)`、`var(--text-muted)`、`var(--accent)`、`var(--accent-soft)`、`var(--accent-blue)` 以自动适配浅色与深色模式。
+      - 细边框圆角卡片、充足留白、`font-variant-numeric: tabular-nums`、简洁线性内联 SVG 图标（`stroke="currentColor"`）。
+      - 估算/对比类内容可加入 `<input type="range">` 滑块、数字输入框或标签页切换；需要触发下一步提问的按钮可添加 `data-send-prompt="下一步指令"` 属性。
+      - 卡片前后自然衔接说明与结论，不要提及以上规则或解释 HTML 源码。
+    """
+
     private static let searchRegex = try? NSRegularExpression(
         pattern: "(联网|搜索|搜一下|查一下|查一查|最新|今天|今日|昨天|本周|近期|新闻|热搜|动态|发布会|股价|价格|行情|官网|文档|攻略|评测|对比一下.*202[567]|github|arxiv|reddit|hacker\\s?news|http://|https://|web\\s?search|latest|news\\b)",
         options: [.caseInsensitive]

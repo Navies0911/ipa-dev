@@ -3,9 +3,11 @@ import Foundation
 
 struct FileTransferService: Sendable {
     let api: LobeAPIClient
+    let urlSession: URLSession
 
-    init(api: LobeAPIClient) {
+    init(api: LobeAPIClient, urlSession: URLSession? = nil) {
         self.api = api
+        self.urlSession = urlSession ?? api.trpc.urlSession
     }
 
     func upload(data: Data, filename: String, mimeType: String) async throws -> (fileId: String, url: String) {
@@ -37,19 +39,24 @@ struct FileTransferService: Sendable {
         var putRequest = URLRequest(url: presignedURL)
         putRequest.httpMethod = "PUT"
         putRequest.httpShouldHandleCookies = false
+        putRequest.assumesHTTP3Capable = false
         putRequest.setValue(finalMime, forHTTPHeaderField: "Content-Type")
         putRequest.setValue(String(prepared.data.count), forHTTPHeaderField: "Content-Length")
 
         let (_, putResponse): (Data, URLResponse)
         do {
-            (_, putResponse) = try await api.trpc.urlSession.upload(for: putRequest, from: prepared.data)
-        } catch let urlError as URLError {
-            if urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost {
-                throw APIError.offline
-            }
-            throw APIError.networkError(urlError.localizedDescription)
+            (_, putResponse) = try await urlSession.upload(for: putRequest, from: prepared.data)
         } catch {
-            throw APIError.networkError(error.localizedDescription)
+            if error is CancellationError || Task.isCancelled {
+                throw error
+            }
+            if let urlError = error as? URLError {
+                await DiagnosticsLogger.shared.log(
+                    "files",
+                    "upload PUT transport error (code \(urlError.code.rawValue)) host=\(presignedURL.host ?? "unknown")"
+                )
+            }
+            throw TRPCClient.mapNetworkError(error)
         }
 
         if let http = putResponse as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
@@ -110,19 +117,15 @@ struct FileTransferService: Sendable {
     }
 
     func downloadAuthenticatedData(urlString: String) async throws -> Data {
-        let request = try await api.trpc.makeAuthenticatedRequest(pathOrURL: urlString, method: "GET")
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await api.trpc.urlSession.data(for: request)
-        } catch let urlError as URLError {
-            if urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost {
-                throw APIError.offline
-            }
-            throw APIError.networkError(urlError.localizedDescription)
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
-        }
+        var request = try await api.trpc.makeAuthenticatedRequest(pathOrURL: urlString, method: "GET")
+        request.assumesHTTP3Capable = false
+        let (data, response) = try await TRPCClient.performData(
+            request,
+            using: urlSession,
+            isIdempotent: true,
+            category: "files",
+            label: "download"
+        )
 
         await api.trpc.captureCookies(from: response)
 

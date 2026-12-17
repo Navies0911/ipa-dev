@@ -103,4 +103,60 @@ final class MarkdownSegmenterTests: XCTestCase {
             XCTFail("Full HTML document should become an html widget")
         }
     }
+
+    func testEscapedBackslashDoesNotCloseDisplayMath() {
+        let raw = #"\[ x \\] + y \]"#
+        let segments = MarkdownSegmenter.split(raw, isStreaming: false)
+        XCTAssertEqual(segments.count, 1)
+        if case .widget(_, .math, let code, _, false) = segments[0] {
+            XCTAssertEqual(code, #"x \\] + y"#)
+        } else {
+            XCTFail("Expected single math widget preserving escaped \\\\]")
+        }
+    }
+
+    func testProtectInlineMathRespectsCodeAndIgnoresDollarSigns() {
+        let raw = """
+        Price is $5 or US$10 and ${val}. Math \\(x^2 + 1\\), escaped \\\\(lit\\\\), empty \\(\\), code `\\(in_code\\)`, nested \\(a \\\\) b\\).
+        ```tex
+        \\(fenced\\)
+        ```
+        """
+        let result = MarkdownSegmenter.protectInlineMath(raw)
+        XCTAssertEqual(result.tokens.count, 2)
+        XCTAssertTrue(result.tokens.values.contains("x^2 + 1"))
+        XCTAssertTrue(result.tokens.values.contains(#"a \\) b"#))
+        XCTAssertTrue(result.protected.contains("$5"))
+        XCTAssertTrue(result.protected.contains("US$10"))
+        XCTAssertTrue(result.protected.contains("${val}"))
+        XCTAssertTrue(result.protected.contains(#"\\(lit\\)"#))
+        XCTAssertTrue(result.protected.contains(#"\(\)"#))
+        XCTAssertTrue(result.protected.contains(#"`\(in_code\)`"#))
+        XCTAssertTrue(result.protected.contains("\n```tex\n\\(fenced\\)\n```"))
+        for (token, _) in result.tokens {
+            XCTAssertTrue(result.protected.contains(token))
+        }
+    }
+
+    func testHtmFenceAliasLowercaseAttrsAndCJKBold() {
+        let htm = "```htm\n<!DOCTYPE html><html><head><title>Alias</title></head><body>Hi</body></html>\n```"
+        let htmSegs = MarkdownSegmenter.split(htm, isStreaming: false)
+        if case .widget(_, .html, _, let title, false)? = htmSegs.first {
+            XCTAssertEqual(title, "Alias")
+        } else {
+            XCTFail("Expected htm fence alias to become an html widget")
+        }
+
+        let upperAttrs = #"<lobeArtifact TYPE="image/svg+xml" TITLE="Badge"><svg/></lobeArtifact>"#
+        let attrSegs = MarkdownSegmenter.split(upperAttrs, isStreaming: false)
+        if case .widget(_, .svg, _, let title, false)? = attrSegs.first {
+            XCTAssertEqual(title, "Badge")
+        } else {
+            XCTFail("Expected lowercase attribute keys to parse TYPE and TITLE")
+        }
+
+        let boldFixed = MarkdownSegmenter.normalizeCJKBoldBoundaries("前文**「中文」**后续 `**「代码」**`")
+        XCTAssertTrue(boldFixed.contains("前文\u{200B}**「中文」**\u{200B}后续"))
+        XCTAssertTrue(boldFixed.contains("`**「代码」**`"))
+    }
 }

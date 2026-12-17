@@ -31,7 +31,8 @@ struct WorkspaceStatusTab: View {
         .refreshable {
             await loadStatus(includeScan: true)
         }
-        .task(id: device.deviceId) {
+        .task(id: "\(device.deviceId)|\(appState.isRightDrawerOpen)") {
+            guard appState.isRightDrawerOpen else { return }
             await loadStatus(includeScan: true)
         }
     }
@@ -103,7 +104,7 @@ struct WorkspaceStatusTab: View {
                         Task { await appState.selectTopic(topicId: topic.id) }
                     } label: {
                         HStack(spacing: 8) {
-                            StatusIndicator(bucket: .running, tick: appState.clock.fastTick, size: 11)
+                            StatusIndicator(bucket: .running, tick: appState.isRightDrawerOpen ? appState.clock.fastTick : 0, size: 11)
                             Text(topic.displayTitle)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(theme.textPrimary)
@@ -182,6 +183,11 @@ struct WorkspaceStatusTab: View {
                 .font(.system(size: 14))
                 .padding(10)
                 .background(theme.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+                )
+            let canDispatch = !dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDispatching
             Button {
                 let text = dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty, !isDispatching else { return }
@@ -196,18 +202,17 @@ struct WorkspaceStatusTab: View {
                     if isDispatching { ProgressView().scaleEffect(0.7).tint(theme.accentPrimaryFg) }
                     Text("派发到 \(device.displayName)")
                         .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(theme.accentPrimaryFg)
+                .foregroundStyle(canDispatch ? theme.accentPrimaryFg : theme.textMuted)
                 .frame(maxWidth: .infinity, minHeight: 40)
                 .background(
-                    dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? theme.textSeparator
-                        : theme.accentPrimary,
+                    canDispatch ? theme.accentPrimary : theme.bgTileInset,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
             }
             .buttonStyle(.plain)
-            .disabled(dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isDispatching)
+            .disabled(!canDispatch)
         }
         .padding(12)
         .ocTile(cornerRadius: 12)

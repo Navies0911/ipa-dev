@@ -11,13 +11,31 @@ enum MessageNormalizer {
         options: []
     )
 
+    private static let mcpImagePathRegex = try? NSRegularExpression(
+        pattern: "/mcp/[^/\\s]+/image/files/[^\\s\"'<>()\\[\\]{}\\\\]+\\.(?:png|jpe?g|webp|gif)(?:\\?[^\\s\"'<>()\\[\\]{}\\\\]*)?",
+        options: [.caseInsensitive]
+    )
+
+    private static let markdownImageRegex = try? NSRegularExpression(
+        pattern: "!\\[[^\\]]*\\]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)",
+        options: []
+    )
+
+    private static let rasterImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif",
+    ]
+
     private static let exportExtensions: Set<String> = [
         "pdf", "pptx", "ppt", "docx", "doc", "xlsx", "xls", "csv",
-        "zip", "tar", "gz", "png", "jpg", "jpeg", "webp", "svg",
+        "zip", "tar", "gz", "png", "jpg", "jpeg", "webp", "gif", "svg",
         "html", "htm", "json", "yaml", "yml", "xml", "txt", "md", "mp3", "mp4",
     ]
 
-    static func normalize(_ raw: [ChatMessage], rootBranchIndex: Int = 0) -> [NormalizedTurn] {
+    static func normalize(
+        _ raw: [ChatMessage],
+        rootBranchIndex: Int? = nil,
+        allowPendingBranch: Bool = false
+    ) -> [NormalizedTurn] {
         // 1. Flatten assistantGroup wrappers while preserving parentId & branch index
         var flat: [ChatMessage] = []
         flat.reserveCapacity(raw.count)
@@ -212,7 +230,8 @@ enum MessageNormalizer {
         let sortedRoots = sortSiblings(roots)
         if sortedRoots.isEmpty { return [] }
 
-        let clampedRootIdx = max(0, min(sortedRoots.count - 1, rootBranchIndex))
+        let rawRootIdx = rootBranchIndex ?? (sortedRoots.count - 1)
+        let clampedRootIdx = max(0, min(sortedRoots.count - 1, rawRootIdx))
         var currentMsg: ChatMessage? = sortedRoots[clampedRootIdx]
         var currentBranchHolderId: String? = nil
         var currentBranchIndex = sortedRoots.count > 1 ? clampedRootIdx : 0
@@ -268,6 +287,9 @@ enum MessageNormalizer {
             if children.isEmpty { break }
 
             let rawMetaIdx = branchHolder.activeBranchIndex ?? msg.activeBranchIndex
+            if allowPendingBranch, let rawMetaIdx, rawMetaIdx >= children.count {
+                break
+            }
             let activeIdx: Int
             if let rawMetaIdx {
                 activeIdx = max(0, min(children.count - 1, rawMetaIdx))
@@ -293,7 +315,52 @@ enum MessageNormalizer {
             currentBranchCount = children.count
         }
 
-        return turns
+        return attachInlineExports(to: turns)
+    }
+
+    static func extractGeneratedImages(from tools: [ToolExecution]) -> [MessageImageItem] {
+        var results: [MessageImageItem] = []
+        var seen = Set<String>()
+
+        func appendIfUnique(_ item: MessageImageItem) {
+            let key = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, seen.insert(key).inserted else { return }
+            results.append(item)
+        }
+
+        for tool in tools {
+            guard let result = tool.result, !result.isEmpty else { continue }
+            if let data = result.data(using: .utf8),
+               let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                for file in extractFilesFromJSON(json) where isRasterImageFile(file) {
+                    if let url = file.url {
+                        appendIfUnique(MessageImageItem(id: url, url: url, alt: file.name))
+                    }
+                }
+            }
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            if let regex = urlRegex {
+                for match in regex.matches(in: result, options: [], range: range) {
+                    if let swiftRange = Range(match.range, in: result) {
+                        let candidate = cleanExtractedURL(String(result[swiftRange]))
+                        if isRasterImageURL(candidate) {
+                            appendIfUnique(MessageImageItem(id: candidate, url: candidate, alt: filenameFromURL(candidate)))
+                        }
+                    }
+                }
+            }
+            if let regex = mcpImagePathRegex {
+                for match in regex.matches(in: result, options: [], range: range) {
+                    if let swiftRange = Range(match.range, in: result),
+                       isStandaloneRelativeMatch(swiftRange, in: result) {
+                        let candidate = cleanExtractedURL(String(result[swiftRange]))
+                        appendIfUnique(MessageImageItem(id: candidate, url: candidate, alt: filenameFromURL(candidate)))
+                    }
+                }
+            }
+        }
+
+        return results
     }
 
     static func extractExportedFiles(from turns: [NormalizedTurn]) -> [MessageFileItem] {
@@ -461,12 +528,103 @@ enum MessageNormalizer {
             }
         }
 
-        return turns
+        return attachInlineExports(to: turns)
     }
 
-    private static func isLoadingPlaceholder(_ content: String) -> Bool {
+    static func isLoadingPlaceholder(_ content: String) -> Bool {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed == "..." || trimmed == "…"
+    }
+
+    private static func attachInlineExports(to turns: [NormalizedTurn]) -> [NormalizedTurn] {
+        turns.map { original in
+            guard original.role == "assistant" else { return original }
+            var turn = original
+
+            var seenImageURLs = Set(turn.images.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines) })
+            seenImageURLs.formUnion(extractMarkdownImageURLs(from: turn.content))
+            var seenFileKeys = Set(turn.files.compactMap { ($0.url ?? $0.id).isEmpty ? nil : ($0.url ?? $0.id) })
+
+            var exportedImages: [MessageImageItem] = []
+            var exportedFiles: [MessageFileItem] = []
+
+            let rawExtracted = extractExportedFilesFromToolsAndContent(turn)
+            for item in rawExtracted {
+                let key = (item.url ?? item.id).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { continue }
+                if isRasterImageFile(item), let url = item.url {
+                    let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if seenImageURLs.insert(cleanURL).inserted {
+                        exportedImages.append(MessageImageItem(id: cleanURL, url: cleanURL, alt: item.name))
+                    }
+                    seenFileKeys.insert(cleanURL)
+                } else if seenFileKeys.insert(key).inserted {
+                    exportedFiles.append(item)
+                }
+            }
+
+            // Include generated images from tools even if they don't match export URL heuristics
+            for img in extractGeneratedImages(from: turn.tools) {
+                let cleanURL = img.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                if seenImageURLs.insert(cleanURL).inserted {
+                    exportedImages.append(img)
+                }
+            }
+
+            turn.exportedImages = exportedImages
+            turn.exportedFiles = exportedFiles
+            return turn
+        }
+    }
+
+    private static func extractExportedFilesFromToolsAndContent(_ turn: NormalizedTurn) -> [MessageFileItem] {
+        var results: [MessageFileItem] = []
+        var seenKeys = Set<String>()
+
+        func appendIfUnique(_ item: MessageFileItem) {
+            let key = item.url ?? item.id
+            guard !key.isEmpty, seenKeys.insert(key).inserted else { return }
+            results.append(item)
+        }
+
+        for tool in turn.tools {
+            guard let result = tool.result, !result.isEmpty else { continue }
+            if let data = result.data(using: .utf8),
+               let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                for file in extractFilesFromJSON(json) {
+                    appendIfUnique(file)
+                }
+            }
+            for url in extractExportURLs(from: result) {
+                appendIfUnique(makeFileItem(fromURL: url))
+            }
+        }
+
+        if !turn.content.isEmpty {
+            for url in extractExportURLs(from: turn.content) {
+                appendIfUnique(makeFileItem(fromURL: url))
+            }
+        }
+
+        return results
+    }
+
+    private static func extractMarkdownImageURLs(from text: String) -> Set<String> {
+        guard text.contains("!["), let regex = markdownImageRegex else { return [] }
+        var urls = Set<String>()
+        let ns = text as NSString
+        for match in regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges >= 2 else { continue }
+            var raw = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.hasPrefix("<") && raw.hasSuffix(">") && raw.count >= 2 {
+                raw = String(raw.dropFirst().dropLast())
+            }
+            let clean = cleanExtractedURL(raw)
+            if !clean.isEmpty {
+                urls.insert(clean)
+            }
+        }
+        return urls
     }
 
     private static func mergeUsage(_ prev: MessageUsage?, _ next: MessageUsage?) -> MessageUsage? {
@@ -502,15 +660,31 @@ enum MessageNormalizer {
         var out: [MessageFileItem] = []
         switch value {
         case .object(let dict):
-            let urlKeys = ["download_url", "downloadUrl", "file_url", "fileUrl", "url"]
+            let explicitDownloadKeys: Set<String> = ["download_url", "downloadUrl", "file_url", "fileUrl"]
+            let explicitImageKeys: Set<String> = ["image_url", "imageUrl"]
+            let urlKeys = ["download_url", "downloadUrl", "file_url", "fileUrl", "image_url", "imageUrl", "url"]
+            let isMarkedImage = (dict["is_image"] ?? dict["isImage"])?.boolValue == true
             for key in urlKeys {
-                if let rawUrl = dict[key]?.stringValue, isExportFileURL(rawUrl) {
-                    let clean = cleanExtractedURL(rawUrl)
+                guard let rawUrl = dict[key]?.stringValue else { continue }
+                let clean = cleanExtractedURL(rawUrl)
+                guard clean.hasPrefix("http://") || clean.hasPrefix("https://") || clean.hasPrefix("/") else {
+                    continue
+                }
+                let accepted: Bool
+                if explicitDownloadKeys.contains(key) || explicitImageKeys.contains(key) || isMarkedImage {
+                    accepted = true
+                } else {
+                    accepted = isExportFileURL(clean) || isRasterImageURL(clean)
+                }
+                if accepted {
                     let name = dict["filename"]?.stringValue
                         ?? dict["name"]?.stringValue
                         ?? filenameFromURL(clean)
-                    let mime = dict["mimeType"]?.stringValue ?? dict["content_type"]?.stringValue
-                    let size = dict["size"]?.intValue.map(Int64.init)
+                    let rawMime = dict["mimeType"]?.stringValue
+                        ?? dict["content_type"]?.stringValue
+                        ?? dict["contentType"]?.stringValue
+                    let mime = rawMime ?? ((isMarkedImage || explicitImageKeys.contains(key)) ? "image/png" : nil)
+                    let size = (dict["size_bytes"] ?? dict["sizeBytes"] ?? dict["size"])?.intValue.map(Int64.init)
                     out.append(MessageFileItem(id: clean, name: name, url: clean, fileType: mime, size: size))
                 }
             }
@@ -550,6 +724,15 @@ enum MessageNormalizer {
             }
         }
 
+        if let regex = mcpImagePathRegex {
+            for match in regex.matches(in: text, options: [], range: range) {
+                if let swiftRange = Range(match.range, in: text),
+                   isStandaloneRelativeMatch(swiftRange, in: text) {
+                    urls.append(cleanExtractedURL(String(text[swiftRange])))
+                }
+            }
+        }
+
         return urls
     }
 
@@ -566,6 +749,9 @@ enum MessageNormalizer {
         if lower.contains("/exports/") || lower.hasPrefix("/f/file_") || lower.contains("/f/file_") {
             return true
         }
+        if matchesMCPImagePath(raw) {
+            return true
+        }
         if lower.contains("x-amz-signature=") {
             if let url = URL(string: raw) {
                 let ext = url.pathExtension.lowercased()
@@ -573,6 +759,41 @@ enum MessageNormalizer {
             }
         }
         return false
+    }
+
+    private static func isStandaloneRelativeMatch(_ range: Range<String.Index>, in text: String) -> Bool {
+        guard range.lowerBound > text.startIndex else { return true }
+        let prev = text[text.index(before: range.lowerBound)]
+        return !(prev.isLetter || prev.isNumber || prev == ":" || prev == "." || prev == "-" || prev == "_" || prev == "/")
+    }
+
+    private static func matchesMCPImagePath(_ raw: String) -> Bool {
+        guard raw.lowercased().contains("/mcp/"), let regex = mcpImagePathRegex else { return false }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.firstMatch(in: raw, options: [], range: range) != nil
+    }
+
+    private static func isRasterImageURL(_ raw: String) -> Bool {
+        if matchesMCPImagePath(raw) { return true }
+        if let url = URL(string: raw) {
+            let ext = url.pathExtension.lowercased()
+            if rasterImageExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isRasterImageFile(_ item: MessageFileItem) -> Bool {
+        if let mime = item.fileType?.lowercased(), mime.hasPrefix("image/") {
+            if mime.contains("svg") { return false }
+            return true
+        }
+        if let url = item.url, isRasterImageURL(url) {
+            return true
+        }
+        let nameExt = (item.name as NSString).pathExtension.lowercased()
+        return rasterImageExtensions.contains(nameExt)
     }
 
     private static func filenameFromURL(_ raw: String) -> String {

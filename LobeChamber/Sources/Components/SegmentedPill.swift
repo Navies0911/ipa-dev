@@ -8,11 +8,21 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
 
     let options: [Option]
     @Binding var selection: Option
+    var horizontalPadding: CGFloat = OCSpacing.md
+    var font: Font = OCTypography.uiCaption
     let label: (Option) -> String
 
-    init(options: [Option], selection: Binding<Option>, label: @escaping (Option) -> String) {
+    init(
+        options: [Option],
+        selection: Binding<Option>,
+        horizontalPadding: CGFloat = OCSpacing.md,
+        font: Font = OCTypography.uiCaption,
+        label: @escaping (Option) -> String
+    ) {
         self.options = options
         self._selection = selection
+        self.horizontalPadding = horizontalPadding
+        self.font = font
         self.label = label
     }
 
@@ -37,10 +47,10 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
             }
         } label: {
             Text(label(option))
-                .font(OCTypography.uiCaption)
+                .font(font)
                 .foregroundStyle(isSelected ? theme.textPrimary : theme.textMuted)
                 .lineLimit(1)
-                .padding(.horizontal, OCSpacing.md)
+                .padding(.horizontal, horizontalPadding)
                 .frame(minHeight: 30)
                 .background {
                     if isSelected {

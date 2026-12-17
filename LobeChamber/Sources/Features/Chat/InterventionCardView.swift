@@ -66,7 +66,7 @@ struct InterventionCardView: View {
                                 .foregroundStyle(theme.textPrimary)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 36)
-                                .background(theme.bgElevated, in: Capsule())
+                                .ocSurfaceButton(cornerRadius: 18)
                         }
                         .buttonStyle(.plain)
                         .disabled(isSubmitting)
@@ -79,6 +79,10 @@ struct InterventionCardView: View {
                         .font(.system(size: 14))
                         .padding(10)
                         .background(theme.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+                        )
                 }
                 HStack(spacing: 10) {
                     Button {

@@ -37,6 +37,8 @@ struct ToolsHubSheet: View {
                     }
                     LabeledContent("已启用工具总数", value: "\(appState.totalConnectorToolCount)")
                 }
+                .listRowBackground(theme.bgElevated)
+                .listRowSeparatorTint(theme.divider)
 
                 Section {
                     if filteredConnectors.isEmpty {
@@ -49,13 +51,17 @@ struct ToolsHubSheet: View {
                     } else {
                         ForEach(filteredConnectors) { connector in
                             connectorRow(connector)
+                                .listRowBackground(theme.bgElevated)
+                                .listRowSeparatorTint(theme.divider)
                         }
                     }
                 } header: {
                     Text("MCP 连接器（\(filteredConnectors.count)）")
                 }
             }
-            .searchable(text: $searchText, prompt: "搜索连接器或工具名称")
+            .scrollContentBackground(.hidden)
+            .background(theme.bgCanvas.ignoresSafeArea())
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索连接器或工具名称")
             .refreshable {
                 await appState.refreshConnectors()
             }

@@ -77,12 +77,12 @@ struct CodeBlockView: View {
                 .foregroundStyle(theme.textMuted)
                 .lineLimit(1)
 
-            if lineCount > 1 {
+            if lineCount > 1 && !canPreviewHTML {
                 Text("·")
                     .font(OCTypography.uiMicro)
                     .foregroundStyle(theme.textSeparator)
 
-                Text("\(lineCount) lines")
+                Text("\(lineCount) 行")
                     .font(OCTypography.uiMicro)
                     .monospacedDigit()
                     .foregroundStyle(theme.textMuted)
@@ -93,7 +93,7 @@ struct CodeBlockView: View {
 
             if canPreviewHTML, let onPreviewHTML {
                 headerActionButton(
-                    title: "Preview",
+                    title: "预览",
                     systemImage: "play.rectangle",
                     tint: theme.textMuted
                 ) {
@@ -103,7 +103,7 @@ struct CodeBlockView: View {
             }
 
             headerActionButton(
-                title: "Wrap",
+                title: "换行",
                 systemImage: isWrapped ? "text.alignleft" : "arrow.right.to.line.compact",
                 tint: isWrapped ? theme.textPrimary : theme.textMuted
             ) {
@@ -115,7 +115,7 @@ struct CodeBlockView: View {
             .accessibilityAddTraits(isWrapped ? [.isSelected] : [])
 
             headerActionButton(
-                title: copied ? "Copied" : "Copy",
+                title: copied ? "已复制" : "复制",
                 systemImage: copied ? "checkmark" : "doc.on.doc",
                 tint: copied ? theme.statusCompleted : theme.textMuted
             ) {
@@ -142,17 +142,18 @@ struct CodeBlockView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, OCSpacing.xs)
             .frame(minHeight: 30)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.96, pressedOpacity: 0.78))
     }
 
     @ViewBuilder
     private var codeBody: some View {
         let display = normalizedCode
-        let highlighted = SyntaxHighlighter.highlight(
+        let highlighted = CodeHighlightCache.shared.highlight(
             code: display,
             language: normalizedLanguage,
             theme: theme,
@@ -213,5 +214,48 @@ struct CodeBlockView: View {
                 }
             }
         }
+    }
+}
+
+private final class CodeHighlightCache: @unchecked Sendable {
+    static let shared = CodeHighlightCache()
+    private let lock = NSLock()
+    private var storage: [String: AttributedString] = [:]
+    private var order: [String] = []
+    private let limit = 80
+
+    func highlight(code: String, language: String, theme: AppTheme, fontSize: CGFloat) -> AttributedString {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in code.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let key = "\(language)|\(theme.preset.rawValue)|\(theme.isDark ? 1 : 0)|\(Int((fontSize * 10).rounded()))|\(code.utf8.count)|\(String(hash, radix: 16))"
+
+        lock.lock()
+        if let cached = storage[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let rendered = SyntaxHighlighter.highlight(
+            code: code,
+            language: language,
+            theme: theme,
+            fontSize: fontSize
+        )
+
+        lock.lock()
+        if storage[key] == nil {
+            order.append(key)
+            if order.count > limit {
+                let evicted = order.removeFirst()
+                storage.removeValue(forKey: evicted)
+            }
+        }
+        storage[key] = rendered
+        lock.unlock()
+        return rendered
     }
 }

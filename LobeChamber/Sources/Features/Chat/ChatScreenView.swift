@@ -6,13 +6,12 @@ struct ChatScreenView: View {
     let isRegularLayout: Bool
 
     @Environment(\.appTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isPinnedToBottom: Bool = true
     @State private var isRenameAlertPresented: Bool = false
     @State private var renameDraft: String = ""
     @State private var isDeleteConfirmPresented: Bool = false
-    @State private var titlePulse: Bool = false
+    @State private var pendingDeleteTurn: NormalizedTurn?
 
     private let bottomSentinelID = "chat-bottom-sentinel"
 
@@ -39,13 +38,42 @@ struct ChatScreenView: View {
         turns.isEmpty && appState.activeLiveRun == nil
     }
 
+    private var activeMessagesError: String? {
+        guard let tid = appState.activeTopicId else { return nil }
+        return appState.messagesErrorByTopic[tid] ?? appState.messagesError
+    }
+
+    private var liveScrollKey: String {
+        guard let run = appState.activeLiveRun else { return "" }
+        return "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(run.activeTools.count)|\(run.status.rawValue)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if let syncErr = appState.lastSyncError, !syncErr.isEmpty {
+                syncErrorBanner(syncErr)
+            }
             transcriptArea
             ComposerView(appState: appState)
         }
         .background(theme.bgCanvas.ignoresSafeArea())
+        .confirmationDialog(
+            "确定删除这条消息？",
+            isPresented: Binding(
+                get: { pendingDeleteTurn != nil },
+                set: { if !$0 { pendingDeleteTurn = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除消息", role: .destructive) {
+                if let target = pendingDeleteTurn {
+                    pendingDeleteTurn = nil
+                    Task { await appState.deleteTurn(target) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingDeleteTurn = nil }
+        }
         .alert("重命名对话", isPresented: $isRenameAlertPresented) {
             TextField("输入新标题", text: $renameDraft)
             Button("取消", role: .cancel) {}
@@ -98,7 +126,40 @@ struct ChatScreenView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationCornerRadius(24)
+            .presentationBackground(theme.bgCanvas)
         }
+    }
+
+    private func syncErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.statusAttention)
+            Text(SignInErrorFormatter.describe(message: message))
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("重试") {
+                Task { await appState.refreshWorkspaceData(silent: false) }
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(theme.statusAttention)
+            Button {
+                appState.lastSyncError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(theme.statusAttentionBg)
     }
 
     // MARK: - 56pt Header
@@ -117,6 +178,7 @@ struct ChatScreenView: View {
                     appState.isContextUsagePresented = true
                 } label: {
                     ContextUsageRing(progress: appState.activeContextUsageProgress, size: 18)
+                        .opacity(appState.activeContextUsageProgress > 0 ? 1.0 : 0.55)
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
@@ -182,23 +244,7 @@ struct ChatScreenView: View {
                     .tracking(-0.1)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
-                    .opacity(isNamingActiveTopic && !reduceMotion ? (titlePulse ? 0.45 : 0.95) : 1.0)
-                    .onAppear {
-                        if isNamingActiveTopic && !reduceMotion {
-                            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                                titlePulse = true
-                            }
-                        }
-                    }
-                    .onChange(of: isNamingActiveTopic) { _, naming in
-                        if naming && !reduceMotion {
-                            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                                titlePulse = true
-                            }
-                        } else {
-                            titlePulse = false
-                        }
-                    }
+                    .ocPulse(isNamingActiveTopic)
             }
             capabilityPill
         }
@@ -231,6 +277,7 @@ struct ChatScreenView: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(theme.bgTile, in: Capsule())
+            .frame(maxWidth: 168, alignment: .leading)
         }
         .buttonStyle(.plain)
     }
@@ -269,7 +316,7 @@ struct ChatScreenView: View {
                     Button {
                         Task { await appState.markTopicRead(topicId: topic.id) }
                     } label: {
-                        Label("标记已读", systemImage: "checkmark.circle")
+                        Label("标记为已读", systemImage: "checkmark.circle")
                     }
                 }
                 ShareLink(item: appState.exportActiveTopicMarkdown()) {
@@ -304,6 +351,27 @@ struct ChatScreenView: View {
                             .foregroundStyle(theme.textMuted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if turns.isEmpty && appState.activeLiveRun == nil, let tid = appState.activeTopicId, let err = activeMessagesError {
+                    VStack(spacing: 14) {
+                        ContentUnavailableView {
+                            Label("加载消息失败", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(SignInErrorFormatter.describe(message: err))
+                        } actions: {
+                            Button {
+                                Task { await appState.loadMessages(forTopicId: tid, forceRemote: true) }
+                            } label: {
+                                Text("重新加载")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(theme.accentPrimaryFg)
+                                    .padding(.horizontal, 20)
+                                    .frame(minHeight: 40)
+                                    .background(theme.accentPrimary, in: Capsule())
+                            }
+                            .buttonStyle(OCTactileButtonStyle())
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if isEmpty {
                     EmptyChatView(appState: appState)
                 } else {
@@ -314,7 +382,10 @@ struct ChatScreenView: View {
                                 MessageTurnView(
                                     appState: appState,
                                     turn: turn,
-                                    isHighlighted: appState.highlightedMessageId == turn.id
+                                    isHighlighted: appState.highlightedMessageId == turn.id,
+                                    onRequestDelete: { target in
+                                        pendingDeleteTurn = target
+                                    }
                                 )
                                 .id(turn.id)
                             }
@@ -340,7 +411,7 @@ struct ChatScreenView: View {
                     .onChange(of: appState.scrollToBottomNonce) { _, _ in
                         scrollToBottom(proxy: proxy, animated: false)
                     }
-                    .onChange(of: appState.activeLiveRun?.streamingText.count ?? 0) { _, _ in
+                    .onChange(of: liveScrollKey) { _, _ in
                         if isPinnedToBottom {
                             scrollToBottom(proxy: proxy, animated: false)
                         }
@@ -356,6 +427,24 @@ struct ChatScreenView: View {
                                 proxy.scrollTo(targetId, anchor: .center)
                             }
                         }
+                    }
+                    .overlay(alignment: .top) {
+                        LinearGradient(
+                            colors: [theme.bgCanvas, theme.bgCanvas.opacity(0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 10)
+                        .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [theme.bgCanvas.opacity(0), theme.bgCanvas],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 12)
+                        .allowsHitTesting(false)
                     }
                 }
 
@@ -392,6 +481,17 @@ struct ChatScreenView: View {
 
     @ViewBuilder
     private func liveRunView(_ run: LiveRunState) -> some View {
+        let fileService = appState.files
+        let trimmedStream = run.streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showStreamMarkdown = !trimmedStream.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmedStream)
+        let draftShape = UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 18,
+            bottomTrailingRadius: 6,
+            topTrailingRadius: 18,
+            style: .continuous
+        )
+
         VStack(alignment: .leading, spacing: 10) {
             if run.runKey.hasPrefix("draft-") && !run.promptPreview.isEmpty {
                 // Show draft optimistic prompt while awaiting resolved topicId
@@ -399,14 +499,12 @@ struct ChatScreenView: View {
                     Spacer(minLength: 44)
                     Text(run.promptPreview)
                         .font(.system(size: 16))
+                        .lineSpacing(5)
                         .foregroundStyle(theme.textPrimary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(theme.bgUserBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(theme.borderUserBubble, lineWidth: 0.5)
-                        )
+                        .background(theme.bgUserBubble, in: draftShape)
+                        .overlay(draftShape.strokeBorder(theme.borderUserBubble, lineWidth: OCMetrics.hairline))
                 }
             }
 
@@ -421,11 +519,22 @@ struct ChatScreenView: View {
                 )
             }
 
-            if !run.streamingText.isEmpty {
+            if showStreamMarkdown {
                 MarkdownRenderer(
                     content: run.streamingText,
                     isStreaming: true,
-                    codeFontSize: appState.settings.codeFontScale.pointSize
+                    codeFontSize: appState.settings.codeFontScale.pointSize,
+                    onExpandWidget: { kind, code, title in
+                        appState.expandedWidget = ExpandedWidgetPayload(kind: kind, code: code, title: title)
+                    },
+                    onSendPrompt: { prompt in
+                        appState.handleWidgetPrompt(prompt)
+                    },
+                    onPreviewImage: { url, title in
+                        appState.previewImage = PreviewImagePayload(url: url, fileId: nil, title: title)
+                    },
+                    imageLoader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
+                    serverBaseURL: appState.currentServerURL
                 )
             } else if run.status == .connecting || run.status == .running {
                 HStack(spacing: 8) {
@@ -441,15 +550,59 @@ struct ChatScreenView: View {
             }
 
             if run.status == .error, let msg = run.errorMessage {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .foregroundStyle(theme.statusError)
-                    Text(msg)
+                        .padding(.top, 1)
+                    Text(SignInErrorFormatter.describe(message: msg))
                         .font(.system(size: 13.5))
                         .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 4)
+                    if !run.promptPreview.isEmpty {
+                        Button("重试") {
+                            let retryPrompt = run.promptPreview
+                            let retryParent = run.branchParentId
+                            let retryTopicId: String? = run.runKey.hasPrefix("draft-") ? nil : run.topicId
+                            appState.liveRuns.removeValue(forKey: run.runKey)
+                            if appState.activeDraftKey == run.runKey {
+                                appState.activeDraftKey = nil
+                            }
+                            Task {
+                                await appState.startAgentRun(
+                                    prompt: retryPrompt,
+                                    topicId: retryTopicId,
+                                    fileIds: [],
+                                    toolHints: [],
+                                    parentMessageId: retryParent,
+                                    steer: false
+                                )
+                            }
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.statusError)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(theme.bgElevated.opacity(0.85), in: Capsule())
+                        .buttonStyle(OCTactileButtonStyle())
+                    }
+                    Button {
+                        appState.liveRuns.removeValue(forKey: run.runKey)
+                        if appState.activeDraftKey == run.runKey {
+                            appState.activeDraftKey = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.textMuted)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭错误提示")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }

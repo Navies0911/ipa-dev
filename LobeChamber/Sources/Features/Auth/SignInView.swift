@@ -11,6 +11,7 @@ struct SignInView: View {
     @State private var isSubmitting: Bool = false
     @State private var isCheckingServer: Bool = false
     @State private var serverReachable: Bool?
+    @State private var lastVerifiedURL: String = ""
     @State private var errorMessage: String?
     @State private var isWebLoginPresented: Bool = false
     @State private var normalizedWebLoginURL: String = ""
@@ -19,25 +20,37 @@ struct SignInView: View {
     private enum Field { case server, email, password }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 28) {
-                Spacer(minLength: 40)
-                headerSection
-                formCard
-                actionsSection
-                statusSlot
-                footnoteSection
-                Spacer(minLength: 24)
+        ZStack {
+            theme.bgCanvas.ignoresSafeArea()
+            theme.ambientGlow.ignoresSafeArea().allowsHitTesting(false)
+
+            ScrollView {
+                VStack(spacing: 26) {
+                    Spacer(minLength: 48)
+                    headerSection
+                    formCard
+                    actionsSection
+                    statusSlot
+                    footnoteSection
+                    Spacer(minLength: 28)
+                }
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 440)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 24)
-            .frame(maxWidth: 440)
-            .frame(maxWidth: .infinity)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .background(theme.bgCanvas.ignoresSafeArea())
         .onAppear {
             if serverURLInput.isEmpty && !appState.currentServerURL.isEmpty {
                 serverURLInput = appState.currentServerURL
+            }
+        }
+        .onChange(of: focusedField) { oldField, newField in
+            if oldField == .server && newField != .server {
+                let trimmed = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && trimmed != lastVerifiedURL && !isCheckingServer {
+                    Task { await verifyServer() }
+                }
             }
         }
         .sheet(isPresented: $isWebLoginPresented) {
@@ -55,11 +68,11 @@ struct SignInView: View {
     }
 
     private var headerSection: some View {
-        VStack(spacing: 14) {
-            BrandMark(size: 56)
+        VStack(spacing: 16) {
+            BrandBadge(size: 62, cornerRadius: 18)
             VStack(spacing: 6) {
                 Text("LobeChamber")
-                    .font(.system(size: 26, weight: .semibold))
+                    .font(OCTypography.displayEmpty)
                     .tracking(-0.4)
                     .foregroundStyle(theme.textPrimary)
                 Text("连接你的自托管 LobeHub 实例")
@@ -72,20 +85,20 @@ struct SignInView: View {
     private var formCard: some View {
         VStack(spacing: 0) {
             serverRow
-            Divider().overlay(theme.divider)
+            OCHairline().padding(.leading, 46)
             emailRow
-            Divider().overlay(theme.divider)
+            OCHairline().padding(.leading, 46)
             passwordRow
         }
-        .background(theme.bgElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .ocSurfaceRaised(cornerRadius: 16)
+        .ocSurfaceRaised(cornerRadius: 18, isFocused: focusedField != nil)
+        .animation(OCMotion.layout, value: focusedField)
     }
 
     private var serverRow: some View {
         HStack(spacing: 10) {
             Image(systemName: "globe")
-                .font(.system(size: 15))
-                .foregroundStyle(theme.textMuted)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(focusedField == .server ? theme.accentPrimary : theme.textMuted)
                 .frame(width: 22)
             TextField("https://your-lobehub.example.com", text: $serverURLInput)
                 .keyboardType(.URL)
@@ -100,26 +113,75 @@ struct SignInView: View {
                     focusedField = .email
                     Task { await verifyServer() }
                 }
-                .onChange(of: serverURLInput) { _, _ in
-                    serverReachable = nil
+                .onChange(of: serverURLInput) { _, newValue in
+                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != lastVerifiedURL {
+                        serverReachable = nil
+                    }
                 }
-            if isCheckingServer {
-                ProgressView().scaleEffect(0.75)
-            } else if let reachable = serverReachable {
-                Circle()
-                    .fill(reachable ? theme.statusCompleted : theme.statusError)
-                    .frame(width: 8, height: 8)
-            }
+            serverReachabilityBadge
         }
         .padding(.horizontal, 14)
-        .frame(minHeight: 50)
+        .frame(minHeight: 52)
+    }
+
+    @ViewBuilder
+    private var serverReachabilityBadge: some View {
+        if isCheckingServer {
+            ProgressView()
+                .scaleEffect(0.7)
+                .frame(width: 24, height: 24)
+        } else if let reachable = serverReachable {
+            if reachable {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(theme.statusCompleted)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("可用")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(theme.statusCompleted)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(theme.statusCompletedBg, in: Capsule())
+            } else {
+                Button {
+                    Task { await verifyServer() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(theme.statusError)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("不可达")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(theme.statusError)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(theme.statusErrorBg, in: Capsule())
+                }
+                .buttonStyle(OCTactileButtonStyle())
+                .accessibilityLabel("重新检测服务器")
+            }
+        } else if !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button {
+                Task { await verifyServer() }
+            } label: {
+                Text("检测")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(theme.bgTile, in: Capsule())
+            }
+            .buttonStyle(OCTactileButtonStyle())
+        }
     }
 
     private var emailRow: some View {
         HStack(spacing: 10) {
             Image(systemName: "envelope")
-                .font(.system(size: 15))
-                .foregroundStyle(theme.textMuted)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(focusedField == .email ? theme.accentPrimary : theme.textMuted)
                 .frame(width: 22)
             TextField("邮箱", text: $email)
                 .keyboardType(.emailAddress)
@@ -133,14 +195,14 @@ struct SignInView: View {
                 .onSubmit { focusedField = .password }
         }
         .padding(.horizontal, 14)
-        .frame(minHeight: 50)
+        .frame(minHeight: 52)
     }
 
     private var passwordRow: some View {
         HStack(spacing: 10) {
             Image(systemName: "lock")
-                .font(.system(size: 15))
-                .foregroundStyle(theme.textMuted)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(focusedField == .password ? theme.accentPrimary : theme.textMuted)
                 .frame(width: 22)
             Group {
                 if showPassword {
@@ -164,38 +226,57 @@ struct SignInView: View {
                 Image(systemName: showPassword ? "eye.slash" : "eye")
                     .font(.system(size: 14))
                     .foregroundStyle(theme.textMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
         }
         .padding(.horizontal, 14)
-        .frame(minHeight: 50)
+        .frame(minHeight: 52)
     }
 
     private var actionsSection: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Button {
                 Task { await submitSignIn() }
             } label: {
                 ZStack {
-                    Text("登录")
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .opacity(isSubmitting ? 0 : 1)
+                    HStack(spacing: 6) {
+                        Text("登录")
+                            .font(.system(size: 15.5, weight: .semibold))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .opacity(isSubmitting ? 0 : 1)
                     if isSubmitting {
                         ProgressView()
                             .tint(theme.accentPrimaryFg)
                     }
                 }
                 .foregroundStyle(theme.accentPrimaryFg)
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: 50)
                 .background(
                     canSubmit ? theme.accentPrimary : theme.accentPrimary.opacity(0.45),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
+                .shadow(
+                    color: canSubmit ? theme.accentPrimary.opacity(theme.isDark ? 0.28 : 0.22) : .clear,
+                    radius: 10,
+                    x: 0,
+                    y: 4
+                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OCTactileButtonStyle())
             .disabled(!canSubmit || isSubmitting)
+
+            HStack(spacing: 10) {
+                OCHairline()
+                Text("或")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textSeparator)
+                OCHairline()
+            }
 
             Button {
                 openWebLogin()
@@ -206,11 +287,11 @@ struct SignInView: View {
                     Text("使用网页登录（备用）")
                         .font(.system(size: 14, weight: .medium))
                 }
-                .foregroundStyle(theme.textSecondary)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .foregroundStyle(theme.textPrimary)
+                .frame(maxWidth: .infinity, minHeight: 46)
                 .ocSurfaceButton(cornerRadius: 14)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OCTactileButtonStyle())
             .disabled(isSubmitting)
         }
     }
@@ -218,32 +299,53 @@ struct SignInView: View {
     private var statusSlot: some View {
         Group {
             if let errorMessage {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 14.5))
                         .foregroundStyle(theme.statusError)
+                        .padding(.top, 1)
                     Text(errorMessage)
                         .font(.system(size: 13))
+                        .lineSpacing(3)
                         .foregroundStyle(theme.textPrimary)
                         .multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+                    if canSubmit && !isSubmitting {
+                        Button("重试") {
+                            Task { await submitSignIn() }
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.statusError)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(theme.bgElevated.opacity(0.85), in: Capsule())
+                        .buttonStyle(OCTactileButtonStyle())
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .transition(.opacity.combined(with: .move(edge: .top)))
             } else {
-                Color.clear.frame(height: 20)
+                Color.clear.frame(height: 1)
             }
         }
+        .frame(minHeight: 44)
         .animation(OCMotion.popup, value: errorMessage)
     }
 
     private var footnoteSection: some View {
-        Text("会话凭据与服务器地址仅保存在本机 iPhone 钥匙串中，不会硬编码或上传至第三方。")
-            .font(.system(size: 12))
-            .foregroundStyle(theme.textMuted)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 8)
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textMuted)
+                .padding(.top, 1)
+            Text("会话凭据与服务器地址仅保存在本机钥匙串中，不会硬编码或上传至第三方。")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textMuted)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 8)
     }
 
     private var canSubmit: Bool {
@@ -262,6 +364,8 @@ struct SignInView: View {
         isCheckingServer = true
         defer { isCheckingServer = false }
         let ok = (try? await appState.authService.checkServerHealth(serverURL: normalized)) ?? false
+        lastVerifiedURL = normalized
+        serverURLInput = normalized
         serverReachable = ok
     }
 
@@ -273,6 +377,7 @@ struct SignInView: View {
 
         do {
             let normalized = try appState.authService.normalizeServerURL(serverURLInput)
+            lastVerifiedURL = normalized
             serverURLInput = normalized
             let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
             let user = try await appState.authService.signInEmail(
@@ -284,7 +389,7 @@ struct SignInView: View {
             password = ""
             await appState.completeSignIn(user: user, serverURL: normalized)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = SignInErrorFormatter.describe(error: error)
             appState.hapticErrorNonce &+= 1
         }
     }
@@ -313,8 +418,63 @@ struct SignInView: View {
             )
             await appState.completeSignIn(user: user, serverURL: normalizedWebLoginURL)
         } catch {
-            errorMessage = "网页登录导入会话失败：\(error.localizedDescription)"
+            errorMessage = "网页登录导入会话失败：\(SignInErrorFormatter.describe(error: error))"
             appState.hapticErrorNonce &+= 1
         }
+    }
+}
+
+enum SignInErrorFormatter {
+    static func describe(error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorSecureConnectionFailed:
+                return "TLS 安全连接失败（握手被中断），请检查服务器 HTTPS 配置或网络环境后重试。"
+            case NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid:
+                return "HTTPS 证书校验失败，请确认服务器证书有效，或改用「使用网页登录」。"
+            case NSURLErrorAppTransportSecurityRequiresSecureConnection:
+                return "系统安全策略拦截了明文 HTTP 请求，请使用 HTTPS 地址。"
+            case NSURLErrorTimedOut:
+                return "连接服务器超时，请检查网络或服务器地址后重试。"
+            case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
+                return "无法解析或连接服务器，请检查域名、端口与网络状态。"
+            case NSURLErrorNetworkConnectionLost:
+                return "网络连接意外中断，请点击重试。"
+            case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed:
+                return "当前无网络连接，请检查 Wi-Fi 或蜂窝数据。"
+            default:
+                break
+            }
+        }
+        return describe(message: error.localizedDescription)
+    }
+
+    static func describe(message: String) -> String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "网络请求失败，请稍后重试。" }
+        let lower = trimmed.lowercased()
+        if lower.contains("ssl error") || lower.contains("secure connection") || lower.contains("-1200") {
+            return "TLS 安全连接失败（握手被中断），请检查服务器 HTTPS 配置或网络环境后重试。"
+        }
+        if lower.contains("certificate") || lower.contains("tls") && lower.contains("trust") {
+            return "HTTPS 证书校验失败，请确认服务器证书有效，或改用「使用网页登录」。"
+        }
+        if lower.contains("app transport security") || lower.contains("-1022") {
+            return "系统安全策略拦截了明文 HTTP 请求，请使用 HTTPS 地址。"
+        }
+        if lower.contains("timed out") || lower.contains("-1001") {
+            return "连接服务器超时，请检查网络或服务器地址后重试。"
+        }
+        if lower.contains("network connection was lost") || lower.contains("-1005") {
+            return "网络连接意外中断，请点击重试。"
+        }
+        if lower.contains("could not connect") || lower.contains("cannot find host") || lower.contains("hostname could not be found") {
+            return "无法解析或连接服务器，请检查域名、端口与网络状态。"
+        }
+        return trimmed
     }
 }

@@ -42,6 +42,13 @@ struct PreviewFilePayload: Identifiable, Equatable {
     let url: URL
 }
 
+struct PreviewImagePayload: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    let fileId: String?
+    let title: String?
+}
+
 struct TransformResultPayload: Identifiable, Equatable {
     let id = UUID()
     let title: String
@@ -64,7 +71,11 @@ final class AppState {
     var hasCachedSession: Bool = false
     var isSceneActive: Bool = true
     var isRefreshing: Bool = false
+    var isLoadingModels: Bool = false
+    var modelsError: String?
     var isLoadingMessages: Bool = false
+    var messagesError: String?
+    var messagesErrorByTopic: [String: String] = [:]
     var lastSyncError: String?
 
     var authPhaseKey: String {
@@ -109,6 +120,7 @@ final class AppState {
     var activeTopicId: String?
     var messagesByTopic: [String: [ChatMessage]] = [:]
     var rootBranchIndexByTopic: [String: Int] = [:]
+    var pendingBranchParentIds: [String: String] = [:]
     var liveRuns: [String: LiveRunState] = [:]
     var pendingInterventions: [String: [PendingIntervention]] = [:]
     var selectedDeviceId: String?
@@ -120,6 +132,11 @@ final class AppState {
     var pendingAttachments: [PendingAttachment] = []
     var oneShotToolHints: [String] = []
     var editingMessage: EditingMessageState?
+    var editingMessageId: String?
+    var editingText: String = ""
+    var isSavingEdit: Bool = false
+    var editError: String?
+    var isVisualModeEnabled: Bool = false
     var highlightedMessageId: String?
     var scrollToBottomNonce: Int = 0
     var activeDraftKey: String?
@@ -144,6 +161,7 @@ final class AppState {
     var isNewProjectSheetPresented: Bool = false
     var expandedWidget: ExpandedWidgetPayload?
     var previewFile: PreviewFilePayload?
+    var previewImage: PreviewImagePayload?
     var toast: AppToast?
     var hapticSendNonce: Int = 0
     var hapticSuccessNonce: Int = 0
@@ -163,6 +181,7 @@ final class AppState {
     private var devicePollTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var isUnauthorizedHalted: Bool = false
+    var isConnectionWarmed: Bool = false
     var pendingTransformResult: TransformResultPayload?
 
     // MARK: - Init
@@ -172,14 +191,15 @@ final class AppState {
         let apiClient = LobeAPIClient(trpc: client)
         self.sessionStore = store
         self.trpc = client
-        self.authService = AuthService(sessionStore: store)
+        self.authService = AuthService(sessionStore: store, urlSession: client.urlSession)
         self.api = apiClient
-        self.files = FileTransferService(api: apiClient)
+        self.files = FileTransferService(api: apiClient, urlSession: client.urlSession)
         self.database = try? LocalDatabase.makeDefault()
         self.clock = StatusClock()
         let loadedSettings = AppSettings.load()
         self.settings = loadedSettings
         self.groupMode = loadedSettings.defaultGroupMode
+        OCHaptics.isEnabled = loadedSettings.hapticsEnabled
     }
 
     // MARK: - Computed Helpers
@@ -245,7 +265,9 @@ final class AppState {
     var activeModel: ModelItem? {
         let modelId = activeTopic?.model ?? settings.preferredModelId ?? activeAgent?.model
         let providerId = activeTopic?.provider ?? settings.preferredProviderId ?? activeAgent?.provider
-        let chatModels = models.filter { $0.enabled && $0.type == "chat" }
+        let chatModels = models.filter {
+            $0.enabled && $0.type == "chat" && !$0.id.lowercased().contains("embedding")
+        }
         if let mid = modelId {
             if let pid = providerId, let exact = chatModels.first(where: { $0.id == mid && $0.providerId == pid }) {
                 return exact
@@ -265,8 +287,11 @@ final class AppState {
     var activeNormalizedTurns: [NormalizedTurn] {
         guard let tid = activeTopicId else { return [] }
         let raw = messagesByTopic[tid] ?? []
-        let rootIdx = rootBranchIndexByTopic[tid] ?? 0
-        return MessageNormalizer.normalize(raw, rootBranchIndex: rootIdx)
+        return MessageNormalizer.normalize(
+            raw,
+            rootBranchIndex: rootBranchIndexByTopic[tid],
+            allowPendingBranch: pendingBranchParentIds[tid] != nil
+        )
     }
 
     var activeTopicDevice: DeviceItem? {
@@ -397,6 +422,7 @@ final class AppState {
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
         settings.save()
+        OCHaptics.isEnabled = settings.hapticsEnabled
     }
 
     func updateClockState() {
@@ -441,6 +467,7 @@ final class AppState {
             if let user = try await authService.getSession() {
                 cachedUser = user
                 isOffline = false
+                isConnectionWarmed = true
                 authPhase = .signedIn(user)
                 await DiagnosticsLogger.shared.log("auth", "Session verified")
                 startDevicePolling()
@@ -479,7 +506,11 @@ final class AppState {
         cachedUser = user
         hasCachedSession = true
         isOffline = false
+        isConnectionWarmed = true
         isUnauthorizedHalted = false
+        lastSyncError = nil
+        modelsError = nil
+        messagesError = nil
         authPhase = .signedIn(user)
         await DiagnosticsLogger.shared.log("auth", "Signed in successfully")
         startDevicePolling()
@@ -500,8 +531,17 @@ final class AppState {
         isSearchPresented = false
         isToolsHubPresented = false
         isContextSheetPresented = false
+        isContextUsagePresented = false
+        isCapabilitySheetPresented = false
+        isModelPickerPresented = false
         isDevicesSheetPresented = false
         isDiagnosticsSheetPresented = false
+        isNewProjectSheetPresented = false
+        editingProject = nil
+        expandedWidget = nil
+        previewFile = nil
+        previewImage = nil
+        pendingTransformResult = nil
         topics = []
         projects = []
         projectTopicsMap = [:]
@@ -511,12 +551,19 @@ final class AppState {
         connectors = []
         agents = []
         models = []
+        modelsError = nil
+        isLoadingModels = false
+        messagesError = nil
+        messagesErrorByTopic = [:]
+        lastSyncError = nil
         activeAgentId = ""
         activeTopicId = nil
         activeDraftKey = nil
         selectedDeviceId = nil
         selectedProjectId = nil
         messagesByTopic = [:]
+        rootBranchIndexByTopic = [:]
+        pendingBranchParentIds = [:]
         messageLRUOrder = []
         liveRuns = [:]
         pendingInterventions = [:]
@@ -525,10 +572,16 @@ final class AppState {
         composerText = ""
         pendingAttachments = []
         editingMessage = nil
+        editingMessageId = nil
+        editingText = ""
+        isSavingEdit = false
+        editError = nil
+        isVisualModeEnabled = false
         oneShotToolHints = []
         cachedUser = nil
         hasCachedSession = false
         isOffline = false
+        isConnectionWarmed = false
         authPhase = .signedOut
     }
 
@@ -615,32 +668,189 @@ final class AppState {
     }
 
     // MARK: - Data Fetching & Safe Topic Merging
-    func refreshWorkspaceData(silent: Bool = true) async {
-        if !silent { isRefreshing = true }
-        defer { isRefreshing = false }
+    private func captureResult<T>(_ operation: () async throws -> T) async -> Result<T, Error> {
+        do {
+            return .success(try await operation())
+        } catch {
+            return .failure(error)
+        }
+    }
 
-        async let configTask = api.getGlobalConfig()
-        async let userTask = api.getUserState()
-        async let modelsTask = api.getModelsAndProviders()
-        async let inboxTask = api.getBuiltinInboxAgent()
-        async let agentsTask = api.listAgents()
+    private func isUnauthorized(_ error: Error) -> Bool {
+        if let apiErr = error as? APIError { return apiErr.isUnauthorized }
+        return false
+    }
 
-        if let cfg = try? await configTask { serverConfig = cfg }
-        if let uState = try? await userTask { userState = uState }
-        if let mp = try? await modelsTask {
-            models = mp.models
-            defaultProviderId = mp.defaultProviderId
+    func ensureAgentGatewayURL() async {
+        if let existing = serverConfig.agentGatewayUrl, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return
+        }
+        do {
+            let cfg = try await api.getGlobalConfig()
+            serverConfig = cfg
+            isConnectionWarmed = true
+        } catch let err as APIError where err.isUnauthorized {
+            handleUnauthorized(err)
+        } catch {
+            await DiagnosticsLogger.shared.log("config", "Retry getGlobalConfig failed: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshModels() async {
+        guard !isLoadingModels else { return }
+        isLoadingModels = true
+        modelsError = nil
+        defer { isLoadingModels = false }
+
+        do {
+            let mp = try await api.getModelsAndProviders()
+            if !mp.models.isEmpty || models.isEmpty {
+                models = mp.models
+            }
+            if !mp.defaultProviderId.isEmpty {
+                defaultProviderId = mp.defaultProviderId
+            }
+            modelsError = nil
+            isConnectionWarmed = true
+            isOffline = false
+        } catch let err as APIError where err.isUnauthorized {
+            handleUnauthorized(err)
+            return
+        } catch {
+            modelsError = error.localizedDescription
+            await DiagnosticsLogger.shared.log("models", "Refresh failed: \(error.localizedDescription)")
         }
 
-        let inbox = try? await inboxTask
-        var fetchedAgents = (try? await agentsTask) ?? []
+        if agents.isEmpty {
+            _ = await fetchAndApplyAgents()
+        }
+    }
+
+    @discardableResult
+    func fetchAndApplyAgents() async -> Bool {
+        let client = api
+        async let inboxRes = captureResult { try await client.getBuiltinInboxAgent() }
+        async let agentsRes = captureResult { try await client.listAgents() }
+        let inboxResult = await inboxRes
+        let agentsResult = await agentsRes
+
+        if case .failure(let err) = inboxResult, isUnauthorized(err) {
+            handleUnauthorized(err)
+            return false
+        }
+        if case .failure(let err) = agentsResult, isUnauthorized(err) {
+            handleUnauthorized(err)
+            return false
+        }
+
+        let inbox = try? inboxResult.get()
+        var fetchedAgents: [AgentItem] = []
+        var anySucceeded = false
+        if case .success = inboxResult { anySucceeded = true }
+        if case .success(let list) = agentsResult {
+            fetchedAgents = list
+            anySucceeded = true
+        }
+
         if let inbox, !fetchedAgents.contains(where: { $0.id == inbox.id }) {
             fetchedAgents.insert(inbox, at: 0)
         }
-        agents = fetchedAgents
-        if activeAgentId.isEmpty {
-            activeAgentId = inbox?.id ?? fetchedAgents.first?.id ?? ""
+
+        if !fetchedAgents.isEmpty {
+            agents = fetchedAgents
+            if activeAgentId.isEmpty || !agents.contains(where: { $0.id == activeAgentId }) {
+                activeAgentId = inbox?.id
+                    ?? agents.first(where: { $0.slug == "inbox" })?.id
+                    ?? agents.first?.id
+                    ?? ""
+            }
+            return true
         }
+
+        if !anySucceeded {
+            if case .failure(let err) = agentsResult {
+                lastSyncError = lastSyncError ?? err.localizedDescription
+                await DiagnosticsLogger.shared.log("agents", "Fetch failed: \(err.localizedDescription)")
+            }
+        }
+        return !agents.isEmpty
+    }
+
+    func refreshWorkspaceData(silent: Bool = true) async {
+        if !silent { isRefreshing = true }
+        lastSyncError = nil
+        isLoadingModels = true
+        defer {
+            isRefreshing = false
+            isLoadingModels = false
+        }
+
+        let client = api
+
+        // Warm a single HTTP/2 TLS socket before issuing parallel requests so they multiplex cleanly
+        if !isConnectionWarmed {
+            let warmRes = await captureResult { try await client.getGlobalConfig() }
+            switch warmRes {
+            case .success(let cfg):
+                serverConfig = cfg
+                isConnectionWarmed = true
+            case .failure(let err):
+                if isUnauthorized(err) {
+                    handleUnauthorized(err)
+                    return
+                }
+                lastSyncError = err.localizedDescription
+                await DiagnosticsLogger.shared.log("config", "Warm getGlobalConfig failed: \(err.localizedDescription)")
+            }
+        } else {
+            let cfgRes = await captureResult { try await client.getGlobalConfig() }
+            if case .success(let cfg) = cfgRes {
+                serverConfig = cfg
+            } else if case .failure(let err) = cfgRes, isUnauthorized(err) {
+                handleUnauthorized(err)
+                return
+            }
+        }
+
+        async let userRes = captureResult { try await client.getUserState() }
+        async let modelsRes = captureResult { try await client.getModelsAndProviders() }
+        async let agentsOk = fetchAndApplyAgents()
+
+        let userResult = await userRes
+        let modelsResult = await modelsRes
+        _ = await agentsOk
+
+        switch userResult {
+        case .success(let uState):
+            userState = uState
+        case .failure(let err):
+            if isUnauthorized(err) {
+                handleUnauthorized(err)
+                return
+            }
+            lastSyncError = lastSyncError ?? err.localizedDescription
+            await DiagnosticsLogger.shared.log("user", "getUserState failed: \(err.localizedDescription)")
+        }
+
+        switch modelsResult {
+        case .success(let mp):
+            if !mp.models.isEmpty || models.isEmpty {
+                models = mp.models
+            }
+            if !mp.defaultProviderId.isEmpty {
+                defaultProviderId = mp.defaultProviderId
+            }
+            modelsError = nil
+        case .failure(let err):
+            if isUnauthorized(err) {
+                handleUnauthorized(err)
+                return
+            }
+            modelsError = err.localizedDescription
+            lastSyncError = lastSyncError ?? err.localizedDescription
+            await DiagnosticsLogger.shared.log("models", "getModelsAndProviders failed: \(err.localizedDescription)")
+        }
+        isLoadingModels = false
 
         await refreshTopicsOnly()
         await refreshProjectsAndDirs()
@@ -664,6 +874,7 @@ final class AppState {
             let combined = mergeTopicLists(existing: topics, incoming: recent + all + byStatus)
             topics = combined
             isOffline = false
+            lastSyncError = nil
             persistTopics()
             reconcileRemoteRunningTopics(combined)
             updateClockState()
@@ -750,13 +961,40 @@ final class AppState {
             if let allDirs = try? await api.listProjectWorkingDirectories(projectId: nil) {
                 workingDirsByProject = Dictionary(grouping: allDirs, by: \.projectId)
             }
-            for project in fetched.prefix(20) {
-                if let pTopics = try? await api.listProjectTopics(projectId: project.id) {
-                    projectTopicsMap[project.id] = pTopics.map(\.id)
-                    let ids = Set(pTopics.map(\.id))
-                    for idx in topics.indices where ids.contains(topics[idx].id) {
-                        topics[idx].projectId = project.id
+            // Bounded concurrency (max 4 in-flight) instead of sequential 20-project loop
+            let projectIds = Array(fetched.prefix(20).map(\.id))
+            let client = api
+            var fetchedMap: [String: [String]] = [:]
+            await withTaskGroup(of: (String, [String]?).self) { group in
+                var nextIdx = 0
+                let limit = min(4, projectIds.count)
+                while nextIdx < limit {
+                    let pid = projectIds[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let list = try? await client.listProjectTopics(projectId: pid)
+                        return (pid, list?.map(\.id))
                     }
+                }
+                while let (pid, topicIds) = await group.next() {
+                    if let topicIds {
+                        fetchedMap[pid] = topicIds
+                    }
+                    if nextIdx < projectIds.count {
+                        let nextPid = projectIds[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            let list = try? await client.listProjectTopics(projectId: nextPid)
+                            return (nextPid, list?.map(\.id))
+                        }
+                    }
+                }
+            }
+            for (pid, topicIds) in fetchedMap {
+                projectTopicsMap[pid] = topicIds
+                let ids = Set(topicIds)
+                for idx in topics.indices where ids.contains(topics[idx].id) {
+                    topics[idx].projectId = pid
                 }
             }
             persistTopics()
@@ -826,11 +1064,20 @@ final class AppState {
     }
 
     // MARK: - Topic & Navigation Actions
+    private func clearInlineEditState() {
+        editingMessage = nil
+        editingMessageId = nil
+        editingText = ""
+        isSavingEdit = false
+        editError = nil
+    }
+
     func startNewChat(projectId: String? = nil, deviceId: String? = nil) {
         // NEVER cancel running tasks when creating a new chat!
         activeTopicId = nil
         activeDraftKey = nil
-        editingMessage = nil
+        clearInlineEditState()
+        messagesError = nil
         if let projectId { selectedProjectId = projectId }
         if let deviceId { selectedDeviceId = deviceId }
         isLeftDrawerOpen = false
@@ -848,7 +1095,8 @@ final class AppState {
         selectedDeviceId = nil
         activeTopicId = nil
         activeDraftKey = nil
-        editingMessage = nil
+        clearInlineEditState()
+        messagesError = nil
         if !contextSummary.isEmpty {
             composerText = contextSummary
         }
@@ -862,18 +1110,20 @@ final class AppState {
         if closeDrawers {
             isLeftDrawerOpen = false
         }
-        editingMessage = nil
+        clearInlineEditState()
         hapticSelectionNonce &+= 1
 
         if topicId.hasPrefix("draft-") {
             activeTopicId = nil
             activeDraftKey = topicId
+            messagesError = nil
             scrollToBottomNonce &+= 1
             return
         }
 
         activeDraftKey = nil
         activeTopicId = topicId
+        messagesError = messagesErrorByTopic[topicId]
 
         if let topic = topics.first(where: { $0.id == topicId }) {
             if let devId = topic.metadata?.deviceId {
@@ -901,9 +1151,16 @@ final class AppState {
                 storeMessagesInMemory(cached, forTopicId: topicId)
             }
         }
-        guard !isOffline || forceRemote else { return }
-        let agentId = topics.first(where: { $0.id == topicId })?.agentId ?? activeAgentId
+        var agentId = topics.first(where: { $0.id == topicId })?.agentId ?? activeAgentId
+        if agentId.isEmpty {
+            _ = await fetchAndApplyAgents()
+            agentId = topics.first(where: { $0.id == topicId })?.agentId ?? activeAgentId
+        }
         guard !agentId.isEmpty else { return }
+        if topicId == activeTopicId {
+            messagesError = nil
+        }
+        messagesErrorByTopic.removeValue(forKey: topicId)
         isLoadingMessages = (messagesByTopic[topicId]?.isEmpty ?? true)
         defer { isLoadingMessages = false }
 
@@ -911,9 +1168,18 @@ final class AppState {
             let fetched = try await api.getMessages(agentId: agentId, topicId: topicId)
             storeMessagesInMemory(fetched, forTopicId: topicId)
             persistMessages(fetched, forTopicId: topicId)
+            isOffline = false
+            messagesErrorByTopic.removeValue(forKey: topicId)
+            if topicId == activeTopicId {
+                messagesError = nil
+            }
         } catch let err as APIError where err.isUnauthorized {
             handleUnauthorized(err)
         } catch {
+            messagesErrorByTopic[topicId] = error.localizedDescription
+            if topicId == activeTopicId {
+                messagesError = error.localizedDescription
+            }
             await DiagnosticsLogger.shared.log("messages", "Load failed for \(topicId): \(error.localizedDescription)")
         }
     }
@@ -1052,6 +1318,20 @@ final class AppState {
             persistTopics()
             try? await api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
         }
+        let targetAgentId = activeTopic?.agentId ?? activeAgentId
+        if !targetAgentId.isEmpty,
+           let aIdx = agents.firstIndex(where: { $0.id == targetAgentId }),
+           (agents[aIdx].model != model.id || agents[aIdx].provider != model.providerId) {
+            agents[aIdx].model = model.id
+            agents[aIdx].provider = model.providerId
+            try? await api.updateAgentConfig(
+                agentId: targetAgentId,
+                value: [
+                    "model": .string(model.id),
+                    "provider": .string(model.providerId),
+                ]
+            )
+        }
         hapticSelectionNonce &+= 1
     }
 
@@ -1112,10 +1392,32 @@ final class AppState {
         defer { loadingPreviewFileIds.remove(file.id) }
         do {
             let localURL = try await files.downloadForPreview(fileId: file.id, urlString: file.url, suggestedName: file.name)
+            let ext = (file.name as NSString).pathExtension.lowercased()
+            let mime = (file.fileType ?? "").lowercased()
+            if ext == "html" || ext == "htm" || ext == "svg" || mime.contains("text/html") || mime.contains("image/svg") {
+                if let text = try? String(contentsOf: localURL, encoding: .utf8), !text.isEmpty {
+                    let kind: VisualWidgetKind = (ext == "svg" || mime.contains("image/svg")) ? .svg : .html
+                    expandedWidget = ExpandedWidgetPayload(kind: kind, code: text, title: file.name)
+                    return
+                }
+            }
             previewFile = PreviewFilePayload(url: localURL)
         } catch {
             showToast("无法预览文件：\(error.localizedDescription)", isError: true)
         }
+    }
+
+    func handleWidgetPrompt(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        expandedWidget = nil
+        if isActiveTopicBoundToOfflineDevice || isCurrentChatRunning {
+            composerText = trimmed
+            showToast("已填入输入框")
+            return
+        }
+        composerText = trimmed
+        Task { await sendCurrentComposer() }
     }
 
     func togglePinnedTool(_ toolId: String) {

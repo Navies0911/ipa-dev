@@ -97,30 +97,16 @@ struct WorkspaceTerminalTab: View {
     }
 
     private var terminalOutputArea: some View {
-        ZStack(alignment: .topTrailing) {
-            ANSITerminalView(
-                text: outputText.isEmpty ? "$ 会话已连接…\n" : outputText,
-                fontSize: max(11.5, appState.settings.codeFontScale.pointSize - 1),
-                autoFollow: $autoFollow
-            )
-            .background(theme.codeBg)
-
-            Button {
-                autoFollow.toggle()
-            } label: {
-                Text(autoFollow ? "跟随" : "已暂停")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(autoFollow ? theme.statusCompleted : theme.textMuted)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(theme.bgElevated.opacity(0.9), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(8)
-        }
+        ANSITerminalView(
+            text: outputText.isEmpty ? "$ 会话已连接…\n" : outputText,
+            fontSize: max(11.5, appState.settings.codeFontScale.pointSize - 1),
+            autoFollow: $autoFollow,
+            isFramed: false
+        )
+        .background(theme.codeBg)
         .overlay(
             Rectangle()
-                .frame(height: 0.5)
+                .frame(height: OCMetrics.hairline)
                 .foregroundStyle(theme.divider),
             alignment: .bottom
         )
@@ -134,7 +120,7 @@ struct WorkspaceTerminalTab: View {
                 keyChip("Esc") { sendRaw("\u{1B}") }
                 keyChip("↑") { sendRaw("\u{1B}[A") }
                 keyChip("↓") { sendRaw("\u{1B}[B") }
-                keyChip("Clear") {
+                keyChip("清屏") {
                     outputText = ""
                     sendRaw("clear\n")
                 }
@@ -145,7 +131,7 @@ struct WorkspaceTerminalTab: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.statusError)
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 30)
+                        .frame(minHeight: 34)
                         .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -162,7 +148,7 @@ struct WorkspaceTerminalTab: View {
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, 10)
-                .frame(minHeight: 30)
+                .frame(minHeight: 34)
                 .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -178,6 +164,10 @@ struct WorkspaceTerminalTab: View {
                 .padding(.horizontal, 10)
                 .frame(minHeight: 38)
                 .background(theme.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+                )
                 .onSubmit { submitCommand() }
 
             Button {
@@ -190,6 +180,7 @@ struct WorkspaceTerminalTab: View {
                     .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("发送命令")
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)

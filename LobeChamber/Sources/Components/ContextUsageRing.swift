@@ -41,7 +41,7 @@ struct ContextUsageRing: View {
         }
         .frame(width: size, height: size)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Context usage")
-        .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
+        .accessibilityLabel("上下文用量")
+        .accessibilityValue("百分之 \(Int((clamped * 100).rounded()))")
     }
 }

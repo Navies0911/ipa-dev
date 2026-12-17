@@ -97,63 +97,78 @@ private struct RootContentView: View {
     }
 
     private var checkingView: some View {
-        VStack(spacing: 16) {
-            BrandMark(size: 52)
-            ProgressView()
-                .tint(theme.accentPrimary)
-            Text("正在连接 LobeHub…")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(theme.textMuted)
+        ZStack {
+            theme.bgCanvas.ignoresSafeArea()
+            theme.ambientGlow.ignoresSafeArea().allowsHitTesting(false)
+            VStack(spacing: 16) {
+                BrandBadge(size: 62, cornerRadius: 18)
+                ProgressView()
+                    .tint(theme.accentPrimary)
+                Text("正在连接 LobeHub…")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(theme.textMuted)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.bgCanvas.ignoresSafeArea())
     }
 
     private func connectionErrorView(message: String) -> some View {
-        VStack(spacing: 20) {
-            BrandMark(size: 48)
-            VStack(spacing: 8) {
-                Text("无法连接服务器")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                Text(message)
-                    .font(.system(size: 14))
-                    .foregroundStyle(theme.textMuted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            }
-            VStack(spacing: 10) {
-                Button {
-                    Task { await appState.bootstrap() }
-                } label: {
-                    Text("重试连接")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(theme.accentPrimaryFg)
-                        .frame(maxWidth: 240, minHeight: 44)
-                        .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        ZStack {
+            theme.bgCanvas.ignoresSafeArea()
+            theme.ambientGlow.ignoresSafeArea().allowsHitTesting(false)
+            VStack(spacing: 22) {
+                BrandBadge(size: 58, cornerRadius: 17)
+                VStack(spacing: 10) {
+                    Text("无法连接服务器")
+                        .font(.system(size: 20, weight: .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(theme.textPrimary)
+                    Text(SignInErrorFormatter.describe(message: message))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal, 24)
                 }
-                if appState.hasCachedSession {
+                VStack(spacing: 10) {
                     Button {
-                        appState.enterOfflineCachedMode()
+                        Task { await appState.bootstrap() }
                     } label: {
-                        Text("进入离线缓存")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(theme.textPrimary)
-                            .frame(maxWidth: 240, minHeight: 44)
-                            .ocSurfaceButton(cornerRadius: 12)
+                        Text("重试连接")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(theme.accentPrimaryFg)
+                            .frame(maxWidth: 260, minHeight: 46)
+                            .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                }
-                Button {
-                    Task { await appState.signOut() }
-                } label: {
-                    Text("切换服务器 / 退出登录")
-                        .font(.system(size: 14))
-                        .foregroundStyle(theme.textMuted)
-                        .padding(.top, 4)
+                    .buttonStyle(OCTactileButtonStyle())
+                    if appState.hasCachedSession {
+                        Button {
+                            appState.enterOfflineCachedMode()
+                        } label: {
+                            Text("进入离线缓存")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                                .frame(maxWidth: 260, minHeight: 46)
+                                .ocSurfaceButton(cornerRadius: 14)
+                        }
+                        .buttonStyle(OCTactileButtonStyle())
+                    }
+                    Button {
+                        Task { await appState.signOut() }
+                    } label: {
+                        Text("切换服务器 / 退出登录")
+                            .font(.system(size: 14))
+                            .foregroundStyle(theme.textMuted)
+                            .frame(minHeight: 36)
+                            .padding(.top, 2)
+                    }
+                    .buttonStyle(OCTactileButtonStyle())
                 }
             }
+            .padding(.horizontal, 20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.bgCanvas.ignoresSafeArea())
     }
 }

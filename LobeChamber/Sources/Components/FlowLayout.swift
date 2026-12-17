@@ -64,7 +64,8 @@ struct FlowLayout: Layout {
         var current = Row()
 
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let proposed = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+            let size = subviews[index].sizeThatFits(proposed)
             let proposedWidth = current.items.isEmpty ? size.width : current.width + spacing + size.width
             if !current.items.isEmpty && proposedWidth > maxWidth {
                 rows.append(current)

@@ -14,6 +14,7 @@ struct WorkspaceFilesTab: View {
     @State private var errorMessage: String?
     @State private var previewPayload: FilePreviewPayload?
     @State private var isLoadingPreview: Bool = false
+    @State private var loadingEntryPath: String?
 
     private struct FilePreviewPayload: Identifiable {
         let id = UUID()
@@ -50,7 +51,7 @@ struct WorkspaceFilesTab: View {
                 ContentUnavailableView("未选择工作目录", systemImage: "folder", description: Text("请在上方选择设备的工作目录"))
             } else {
                 searchAndBreadcrumbBar
-                Divider().overlay(theme.divider)
+                Rectangle().fill(theme.divider).frame(height: OCMetrics.hairline)
                 fileListBody
             }
         }
@@ -64,6 +65,7 @@ struct WorkspaceFilesTab: View {
             filePreviewSheet(payload)
                 .presentationDetents([.large])
                 .presentationCornerRadius(24)
+                .presentationBackground(theme.bgCanvas)
         }
     }
 
@@ -145,7 +147,7 @@ struct WorkspaceFilesTab: View {
                         entryRow(entry)
                     }
                     if filteredEntries.isEmpty {
-                        Text("目录为空")
+                        Text(filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "目录为空" : "无匹配文件")
                             .font(.system(size: 13))
                             .foregroundStyle(theme.textMuted)
                             .padding(.vertical, 36)
@@ -185,7 +187,11 @@ struct WorkspaceFilesTab: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if entry.isDirectory {
+                if loadingEntryPath == entry.relativePath {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .frame(width: 20, height: 20)
+                } else if entry.isDirectory {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11))
                         .foregroundStyle(theme.textMuted)
@@ -211,8 +217,10 @@ struct WorkspaceFilesTab: View {
                             Image(uiImage: uiImg)
                                 .resizable()
                                 .scaledToFit()
+                                .frame(maxWidth: .infinity)
                                 .padding()
                         }
+                        .background(theme.bgCanvas)
                     } else {
                         ContentUnavailableView("二进制文件", systemImage: "doc.zipper", description: Text("暂不支持直接预览此类型文件"))
                     }
@@ -231,6 +239,8 @@ struct WorkspaceFilesTab: View {
                                 theme: theme,
                                 fontSize: appState.settings.codeFontScale.pointSize
                             ))
+                            .lineSpacing(OCTypography.codeLineSpacing)
+                            .fixedSize(horizontal: true, vertical: true)
                             .textSelection(.enabled)
                         }
                         .padding(14)
@@ -296,7 +306,11 @@ struct WorkspaceFilesTab: View {
     private func openFile(_ entry: RemoteDirectoryEntry) async {
         guard !isLoadingPreview else { return }
         isLoadingPreview = true
-        defer { isLoadingPreview = false }
+        loadingEntryPath = entry.relativePath
+        defer {
+            isLoadingPreview = false
+            loadingEntryPath = nil
+        }
         let sep = rootPath.contains("\\") ? "\\" : "/"
         let normalizedRel = entry.relativePath.replacingOccurrences(of: sep == "\\" ? "/" : "\\", with: sep)
         let fullPath = rootPath.hasSuffix(sep) ? "\(rootPath)\(normalizedRel)" : "\(rootPath)\(sep)\(normalizedRel)"
