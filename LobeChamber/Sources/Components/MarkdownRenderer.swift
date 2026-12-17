@@ -13,7 +13,7 @@ struct MarkdownRenderer: View {
     var codeFontSize: CGFloat = 13.5
     var onExpandWidget: ((VisualWidgetKind, String, String?) -> Void)? = nil
 
-    @State private var fallbackExpandedWidget: ExpandedWidgetPayload?
+    @State private var fallbackExpandedWidget: MarkdownExpandedWidgetPayload?
 
     init(
         content: String,
@@ -88,12 +88,12 @@ struct MarkdownRenderer: View {
         if let onExpandWidget {
             onExpandWidget(kind, code, title)
         } else {
-            fallbackExpandedWidget = ExpandedWidgetPayload(kind: kind, code: code, title: title)
+            fallbackExpandedWidget = MarkdownExpandedWidgetPayload(kind: kind, code: code, title: title)
         }
     }
 }
 
-private struct ExpandedWidgetPayload: Identifiable {
+private struct MarkdownExpandedWidgetPayload: Identifiable {
     let id = UUID()
     let kind: VisualWidgetKind
     let code: String
