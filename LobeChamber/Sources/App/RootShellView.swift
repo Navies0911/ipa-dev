@@ -1,0 +1,266 @@
+import SwiftUI
+
+struct RootShellView: View {
+    @Bindable var appState: AppState
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.appTheme) private var theme
+    @State private var dragOffset: CGFloat = 0
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if sizeClass == .regular {
+                regularLayout
+            } else {
+                compactThreeSurfaceShell
+            }
+
+            if let toast = appState.toast {
+                toastBanner(toast)
+                    .padding(.top, 12)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(50)
+            }
+        }
+        .animation(OCMotion.popup, value: appState.toast)
+        .sheet(isPresented: $appState.isSearchPresented) {
+            SearchSheetView(appState: appState)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isSettingsPresented) {
+            SettingsSheetView(appState: appState)
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isToolsHubPresented) {
+            ToolsHubSheet(appState: appState)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isContextSheetPresented) {
+            ContextSheetView(appState: appState)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isContextUsagePresented) {
+            ContextUsageSheet(appState: appState)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isCapabilitySheetPresented) {
+            CapabilityLimitsSheet(appState: appState)
+                .presentationDetents([.medium])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isModelPickerPresented) {
+            ModelPickerSheet(appState: appState)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isDevicesSheetPresented) {
+            NavigationStack {
+                DevicesSheetView(appState: appState, showDoneButton: true)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isDiagnosticsSheetPresented) {
+            NavigationStack {
+                DiagnosticsSheetView(appState: appState)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { appState.isDiagnosticsSheetPresented = false }
+                        }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $appState.isNewProjectSheetPresented) {
+            ProjectEditorSheet(appState: appState, project: nil)
+                .presentationDetents([.medium])
+                .presentationCornerRadius(24)
+        }
+        .sheet(item: $appState.editingProject) { project in
+            ProjectEditorSheet(appState: appState, project: project)
+                .presentationDetents([.medium])
+                .presentationCornerRadius(24)
+        }
+        .sheet(item: $appState.previewFile) { payload in
+            QuickLookSheet(url: payload.url)
+        }
+        .sheet(item: $appState.expandedWidget) { payload in
+            NavigationStack {
+                SandboxedWebCard(
+                    kind: payload.kind,
+                    code: payload.code,
+                    title: payload.title,
+                    incomplete: false
+                )
+                .padding()
+                .background(theme.bgCanvas.ignoresSafeArea())
+                .navigationTitle(payload.title ?? payload.kind.rawValue.uppercased())
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") { appState.expandedWidget = nil }
+                    }
+                }
+            }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: appState.hapticSendNonce) { _, _ in appState.settings.hapticsEnabled }
+        .sensoryFeedback(.success, trigger: appState.hapticSuccessNonce) { _, _ in appState.settings.hapticsEnabled }
+        .sensoryFeedback(.error, trigger: appState.hapticErrorNonce) { _, _ in appState.settings.hapticsEnabled }
+        .sensoryFeedback(.selection, trigger: appState.hapticSelectionNonce) { _, _ in appState.settings.hapticsEnabled }
+        .sensoryFeedback(.impact(weight: .soft), trigger: appState.hapticCompleteNonce) { _, _ in appState.settings.hapticsEnabled }
+    }
+
+    // MARK: - Regular (iPad / Landscape) 3-Column Adaptive Layout
+    private var regularLayout: some View {
+        NavigationSplitView {
+            SessionsDrawerView(appState: appState)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+                .toolbar(.hidden, for: .navigationBar)
+        } detail: {
+            ChatScreenView(appState: appState, isRegularLayout: true)
+                .toolbar(.hidden, for: .navigationBar)
+        }
+        .inspector(isPresented: $appState.isRightDrawerOpen) {
+            WorkspaceDrawerView(appState: appState)
+                .inspectorColumnWidth(min: 320, ideal: 380, max: 460)
+        }
+        .navigationSplitViewStyle(.balanced)
+        .background(theme.bgCanvas.ignoresSafeArea())
+    }
+
+    // MARK: - Compact (iPhone) 3-Surface Slide-Over Shell
+    private var compactThreeSurfaceShell: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let leftWidth = min(width * 0.84, 360)
+            let rightWidth = min(width * 0.88, 400)
+            let anyOpen = appState.isLeftDrawerOpen || appState.isRightDrawerOpen
+
+            ZStack(alignment: .leading) {
+                ChatScreenView(appState: appState, isRegularLayout: false)
+                    .frame(width: width, height: geo.size.height)
+                    .disabled(anyOpen)
+
+                // Dim scrim
+                if anyOpen {
+                    Color.black
+                        .opacity(theme.isDark ? 0.56 : 0.32)
+                        .ignoresSafeArea()
+                        .onTapGesture { closeDrawers() }
+                        .transition(.opacity)
+                        .zIndex(10)
+                }
+
+                // Left Sessions Drawer
+                SessionsDrawerView(appState: appState)
+                    .frame(width: leftWidth, height: geo.size.height)
+                    .background(theme.bgSidebar)
+                    .shadow(color: .black.opacity(appState.isLeftDrawerOpen ? 0.25 : 0), radius: 20, x: 4, y: 0)
+                    .offset(x: appState.isLeftDrawerOpen ? min(0, dragOffset) : -leftWidth)
+                    .zIndex(20)
+                    .accessibilityHidden(!appState.isLeftDrawerOpen)
+
+                // Right Workspace Drawer
+                WorkspaceDrawerView(appState: appState)
+                    .frame(width: rightWidth, height: geo.size.height)
+                    .background(theme.bgSidebar)
+                    .shadow(color: .black.opacity(appState.isRightDrawerOpen ? 0.25 : 0), radius: 20, x: -4, y: 0)
+                    .offset(x: appState.isRightDrawerOpen ? max(width - rightWidth, width - rightWidth + dragOffset) : width)
+                    .zIndex(25)
+                    .accessibilityHidden(!appState.isRightDrawerOpen)
+            }
+            .animation(OCMotion.layout, value: appState.isLeftDrawerOpen)
+            .animation(OCMotion.layout, value: appState.isRightDrawerOpen)
+            .simultaneousGesture(edgeSwipeGesture(screenWidth: width))
+        }
+        .background(theme.bgCanvas.ignoresSafeArea())
+    }
+
+    private func edgeSwipeGesture(screenWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 24, coordinateSpace: .local)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > abs(dy) * 1.4 else { return }
+                if appState.isLeftDrawerOpen && dx < 0 {
+                    dragOffset = dx
+                } else if appState.isRightDrawerOpen && dx > 0 {
+                    dragOffset = dx
+                }
+            }
+            .onEnded { value in
+                let startX = value.startLocation.x
+                let dx = value.translation.width
+                let dy = value.translation.height
+                defer {
+                    withAnimation(OCMotion.layout) { dragOffset = 0 }
+                }
+                guard abs(dx) > abs(dy) * 1.4 else { return }
+                let edgeThreshold: CGFloat = 34
+                let commitThreshold: CGFloat = 68
+
+                if appState.isLeftDrawerOpen {
+                    if dx < -commitThreshold {
+                        appState.isLeftDrawerOpen = false
+                        appState.hapticSelectionNonce &+= 1
+                    }
+                } else if appState.isRightDrawerOpen {
+                    if dx > commitThreshold {
+                        appState.isRightDrawerOpen = false
+                        appState.hapticSelectionNonce &+= 1
+                    }
+                } else {
+                    if startX <= edgeThreshold && dx > commitThreshold {
+                        appState.isLeftDrawerOpen = true
+                        appState.hapticSelectionNonce &+= 1
+                    } else if startX >= screenWidth - edgeThreshold && dx < -commitThreshold {
+                        appState.isRightDrawerOpen = true
+                        appState.hapticSelectionNonce &+= 1
+                    }
+                }
+            }
+    }
+
+    private func closeDrawers() {
+        withAnimation(OCMotion.layout) {
+            appState.isLeftDrawerOpen = false
+            appState.isRightDrawerOpen = false
+        }
+    }
+
+    // MARK: - Toast Banner
+    private func toastBanner(_ toast: AppToast) -> some View {
+        Button {
+            appState.dismissToast()
+            if let tid = toast.topicId {
+                Task { await appState.selectTopic(topicId: tid) }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(toast.isError ? theme.statusError : (toast.topicId != nil ? theme.statusCompleted : theme.accentPrimary))
+                    .frame(width: 8, height: 8)
+                Text(toast.message)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if toast.topicId != nil {
+                    Spacer(minLength: 4)
+                    Text("查看")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.accentPrimary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .ocSurfaceFloating(cornerRadius: 16)
+        }
+        .buttonStyle(.plain)
+    }
+}

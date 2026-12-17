@@ -1,0 +1,45 @@
+# Xcode & XcodeGen
+*.xcodeproj
+*.xcworkspace
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.hmap
+*.ipa
+*.sha256
+*.dSYM.zip
+*.dSYM
+
+# Build & SwiftPM caches
+DerivedData/
+build/
+build-sim/
+build-ios/
+dist/
+.build/
+.swiftpm/
+.spm-cache/
+Packages/
+
+# Fetched offline web assets (populated by scripts/fetch-web-assets.sh in CI or locally)
+LobeChamber/Resources/WebAssets/*
+!LobeChamber/Resources/WebAssets/.gitkeep
+
+# Local overrides & secrets (never commit!)
+*.xcconfig.local
+.env
+.env.*
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.pem
+
+# OS
+.DS_Store
+Thumbs.db

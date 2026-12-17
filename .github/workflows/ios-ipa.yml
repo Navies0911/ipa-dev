@@ -1,0 +1,231 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: LobeChamber
+  SCHEME: LobeChamber
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build-ipa:
+    # macos-latest currently resolves to macos-26 (arm64, default Xcode 26.6, iOS 26.5 SDK)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode toolchain
+        id: xcode
+        run: |
+          xcodebuild -version
+          XCODE_VER="$(xcodebuild -version | head -n1 | awk '{print $2}')"
+          echo "version=${XCODE_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute version metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="1.0.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          SHORT_VER="$(echo "${VER}" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          if [[ -z "${SHORT_VER}" ]]; then
+            SHORT_VER="1.0.0"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"
+          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Version=${VER} | ShortVersion=${SHORT_VER} | Build=${GITHUB_RUN_NUMBER}"
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ runner.os }}-${{ runner.arch }}-xcodegen
+          restore-keys: |
+            brew-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            .spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ steps.xcode.outputs.version }}-${{ hashFiles('project.yml', '**/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ steps.xcode.outputs.version }}-
+
+      - name: Install XcodeGen
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen --version
+
+      - name: Fetch pinned offline KaTeX & Mermaid assets
+        run: bash scripts/fetch-web-assets.sh
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Resolve SwiftPM dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "${APP_NAME}.xcodeproj" \
+            -scheme "${SCHEME}" \
+            -clonedSourcePackagesDirPath .spm-cache
+
+      - name: Select available iPhone Simulator
+        id: sim
+        run: |
+          SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin).get("devices", {})
+          runtimes = sorted((r for r in devices if "iOS" in r), reverse=True)
+          fallback = None
+          for rt in runtimes:
+              for d in devices[rt]:
+                  if not d.get("isAvailable"):
+                      continue
+                  name = d.get("name", "")
+                  if "iPhone" in name:
+                      if fallback is None:
+                          fallback = (d["udid"], name)
+                      if "SE" not in name:
+                          print(d["udid"])
+                          sys.stderr.write(f"Selected simulator: {name} ({rt})\n")
+                          sys.exit(0)
+          if fallback:
+              print(fallback[0])
+              sys.stderr.write(f"Selected fallback simulator: {fallback[1]}\n")
+              sys.exit(0)
+          sys.stderr.write("No available iPhone simulator found\n")
+          sys.exit(1)
+          ')"
+          echo "udid=${SIM_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests (iphonesimulator)
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project "${APP_NAME}.xcodeproj" \
+            -scheme "${SCHEME}" \
+            -sdk iphonesimulator \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build-sim \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -enableCodeCoverage NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify
+
+      - name: Build unsigned Release app (iphoneos arm64)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "${APP_NAME}.xcodeproj" \
+            -scheme "${SCHEME}" \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build-ios \
+            -clonedSourcePackagesDirPath .spm-cache \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ steps.meta.outputs.short_version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            | xcbeautify
+
+      - name: Package & verify unsigned IPA
+        id: pkg
+        run: |
+          set -euo pipefail
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          test -d "${APP_PATH}"
+
+          # Strip any stray signature/profile artifacts so sideloaders can re-sign cleanly
+          rm -rf "${APP_PATH}/_CodeSignature" "${APP_PATH}/embedded.mobileprovision" "${APP_PATH}/SC_Info"
+
+          # Verify Info.plist fields
+          plutil -lint "${APP_PATH}/Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${APP_PATH}/Info.plist")"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "${APP_PATH}/Info.plist")"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_PATH}/Info.plist")"
+          echo "BundleID=${BUNDLE_ID} | MinimumOSVersion=${MIN_OS} | Executable=${EXEC_NAME}"
+          test "${MIN_OS}" = "17.0"
+
+          # Verify arm64 binary slice
+          lipo -info "${APP_PATH}/${EXEC_NAME}"
+          lipo -archs "${APP_PATH}/${EXEC_NAME}" | grep -qw "arm64"
+          file "${APP_PATH}/${EXEC_NAME}"
+
+          # Verify AppIcon & asset catalog compiled
+          test -f "${APP_PATH}/Assets.car"
+          if ! ls "${APP_PATH}"/AppIcon*.png >/dev/null 2>&1; then
+            /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "${APP_PATH}/Info.plist" >/dev/null
+          fi
+          echo "Verified Assets.car and AppIcon entries."
+
+          # Check WebAssets folder presence
+          if [[ -f "${APP_PATH}/WebAssets/katex.min.js" ]]; then
+            echo "Offline WebAssets bundled (KaTeX + Mermaid)."
+          else
+            echo "::warning::Offline WebAssets not present; app will use built-in fallback renderer."
+          fi
+
+          # Assemble Payload/<App>.app and zip preserving symlinks (-y)
+          rm -rf dist && mkdir -p dist/Payload
+          cp -a "${APP_PATH}" dist/Payload/
+          IPA_NAME="${APP_NAME}-${{ steps.meta.outputs.version }}-unsigned.ipa"
+          (cd dist && zip -r -y -9 "${IPA_NAME}" Payload)
+          rm -rf dist/Payload
+          (cd dist && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+
+          ls -lh "dist/${IPA_NAME}"
+          cat "dist/${IPA_NAME}.sha256"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.ipa_name }}
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LobeChamber ${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.ipa
+            dist/*.sha256
