@@ -112,7 +112,7 @@ struct RootShellView: View {
         .sensoryFeedback(.success, trigger: appState.hapticSuccessNonce) { _, _ in appState.settings.hapticsEnabled }
         .sensoryFeedback(.error, trigger: appState.hapticErrorNonce) { _, _ in appState.settings.hapticsEnabled }
         .sensoryFeedback(.selection, trigger: appState.hapticSelectionNonce) { _, _ in appState.settings.hapticsEnabled }
-        .sensoryFeedback(.impact(weight: .soft), trigger: appState.hapticCompleteNonce) { _, _ in appState.settings.hapticsEnabled }
+        .sensoryFeedback(.impact(flexibility: .soft), trigger: appState.hapticCompleteNonce) { _, _ in appState.settings.hapticsEnabled }
     }
 
     // MARK: - Regular (iPad / Landscape) 3-Column Adaptive Layout
