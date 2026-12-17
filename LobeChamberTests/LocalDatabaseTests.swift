@@ -4,7 +4,8 @@ import XCTest
 final class LocalDatabaseTests: XCTestCase {
     func testTopicsUpsertLoadAndCascadeDelete() async throws {
         let db = try LocalDatabase.makeInMemory()
-        XCTAssertEqual(await db.databaseSizeBytes(), 0)
+        let initialSize = await db.databaseSizeBytes()
+        XCTAssertEqual(initialSize, 0)
 
         let now = Date()
         let t1 = TopicItem(id: "t1", title: "First", agentId: "a1", updatedAt: now.addingTimeInterval(-60))
