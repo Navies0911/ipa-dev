@@ -54,11 +54,11 @@ enum TopicNaming {
         options: [.caseInsensitive]
     )
     private static let leadingWrapRegex = try? NSRegularExpression(
-        pattern: "^[\"'“”‘’「」『』《》`*\\-\\s]+",
+        pattern: "^[\"'“”‘’「」『』《》【】`*\\-\\s]+",
         options: []
     )
     private static let trailingWrapRegex = try? NSRegularExpression(
-        pattern: "[\"'“”‘’「」『』《》`*\\s]+$",
+        pattern: "[\"'“”‘’「」『』《》【】`*\\s]+$",
         options: []
     )
     private static let trailingPunctRegex = try? NSRegularExpression(
@@ -148,11 +148,15 @@ enum TopicNaming {
             .first(where: { !$0.isEmpty }) ?? ""
 
         var title = firstLine
-        title = replace(titlePrefixRegex, in: title, with: "")
-        title = replace(leadingWrapRegex, in: title, with: "")
-        title = replace(trailingWrapRegex, in: title, with: "")
-        title = replace(trailingPunctRegex, in: title, with: "")
-        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<8 {
+            let previous = title
+            title = replace(titlePrefixRegex, in: title, with: "")
+            title = replace(leadingWrapRegex, in: title, with: "")
+            title = replace(trailingWrapRegex, in: title, with: "")
+            title = replace(trailingPunctRegex, in: title, with: "")
+            title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title == previous { break }
+        }
 
         if placeholderTitles.contains(title) {
             return ""

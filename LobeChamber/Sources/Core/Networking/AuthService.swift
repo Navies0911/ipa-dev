@@ -14,7 +14,17 @@ struct AuthService: Sendable {
         guard !value.isEmpty else {
             throw APIError.invalidServerURL
         }
-        if !value.lowercased().hasPrefix("http://") && !value.lowercased().hasPrefix("https://") {
+        let lowered = value.lowercased()
+        let hasExplicitScheme = value.range(of: "^[a-zA-Z][a-zA-Z0-9+.-]*://", options: .regularExpression) != nil
+        if hasExplicitScheme {
+            guard lowered.hasPrefix("http://") || lowered.hasPrefix("https://") else {
+                throw APIError.invalidServerURL
+            }
+        } else {
+            // Reject non-http schemes without slashes (e.g. "javascript:", "mailto:") while allowing "host:port"
+            if value.range(of: "^[a-zA-Z][a-zA-Z0-9+.-]*:(?![0-9]+(?:/|$|\\?|#))", options: .regularExpression) != nil {
+                throw APIError.invalidServerURL
+            }
             value = "https://\(value)"
         }
         while value.hasSuffix("/") {

@@ -90,29 +90,48 @@ enum SuperJSON {
 
         if let payload {
             let item: JSONValue
+            let isBatchArray: Bool
             if case .array(let arr) = payload, let first = arr.first {
                 item = first
+                isBatchArray = true
             } else {
                 item = payload
+                isBatchArray = false
             }
 
             if let errorVal = item["error"], errorVal != .null {
-                if case .string(let message) = errorVal {
-                    throw APIError.trpcError(code: nil, message: message)
+                let isTRPCEnvelope: Bool
+                if case .object(let errDict) = errorVal {
+                    isTRPCEnvelope = errDict["json"] != nil
+                        || errDict["data"]?["code"] != nil
+                        || errDict["data"]?["httpStatus"] != nil
+                        || (errDict["code"] != nil && errDict["code"] != .null)
+                        || (isBatchArray && errDict["message"] != nil)
+                } else {
+                    isTRPCEnvelope = false
                 }
-                let errJson = errorVal["json"] ?? errorVal
-                let code = errJson["data"]?["code"]?.stringValue
-                let httpStatus = errJson["data"]?["httpStatus"]?.intValue
-                let message = errJson["message"]?.stringValue
-                    ?? errorVal["message"]?.stringValue
-                    ?? "tRPC request failed"
-                if code == "UNAUTHORIZED" || httpStatus == 401 {
-                    throw APIError.unauthorized(message)
+
+                if isTRPCEnvelope {
+                    let errJson = errorVal["json"] ?? errorVal
+                    let code = errJson["data"]?["code"]?.stringValue ?? errJson["code"]?.stringValue
+                    let httpStatus = errJson["data"]?["httpStatus"]?.intValue
+                    let message = errJson["message"]?.stringValue
+                        ?? errorVal["message"]?.stringValue
+                        ?? "tRPC request failed"
+                    if code == "UNAUTHORIZED" || httpStatus == 401 {
+                        throw APIError.unauthorized(message)
+                    }
+                    if code == "PRECONDITION_FAILED" || httpStatus == 412 {
+                        throw APIError.preconditionFailed(message)
+                    }
+                    throw APIError.trpcError(code: code, message: message)
                 }
-                if code == "PRECONDITION_FAILED" || httpStatus == 412 {
-                    throw APIError.preconditionFailed(message)
+
+                let message = extractFallbackMessage(from: item) ?? "Request failed on \(procedure)"
+                if !(200..<300).contains(statusCode) {
+                    throw APIError.httpError(statusCode: statusCode, message: message)
                 }
-                throw APIError.trpcError(code: code, message: message)
+                throw APIError.trpcError(code: nil, message: message)
             }
 
             if !(200..<300).contains(statusCode) {

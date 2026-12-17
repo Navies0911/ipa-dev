@@ -444,7 +444,7 @@ actor GatewayStreamClient {
             continuation.onTermination = { [weak self] _ in
                 Task { await self?.stop() }
             }
-            Task { await self.beginStreaming() }
+            Task { self.beginStreaming() }
         }
     }
 
