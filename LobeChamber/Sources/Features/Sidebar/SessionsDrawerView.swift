@@ -4,10 +4,30 @@ struct SessionsDrawerView: View {
     @Bindable var appState: AppState
     @Environment(\.appTheme) private var theme
 
-    @State private var collapsedBuckets: Set<TopicStatusBucket> = []
-    @State private var collapsedProjects: Set<String> = []
-    @State private var isDevicesExpanded: Bool = true
-    @State private var isUnassignedCollapsed: Bool = false
+    private static let defaultRecentGroupLimit = 6
+    private static let defaultPinnedLimit = 5
+    private static let defaultProjectLimit = 6
+
+    private enum RecentDateGroup: String, CaseIterable, Hashable, Identifiable {
+        case today, yesterday, week, month, older
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .today: return "今天"
+            case .yesterday: return "昨天"
+            case .week: return "7 天内"
+            case .month: return "30 天内"
+            case .older: return "更早"
+            }
+        }
+    }
+
+    @State private var bucketToggles: [TopicStatusBucket: Bool] = [:]
+    @State private var dateGroupToggles: [RecentDateGroup: Bool] = [:]
+    @State private var projectToggles: [String: Bool] = [:]
+    @State private var unassignedCollapsedOverride: Bool? = nil
+    @State private var expandedRowGroups: Set<String> = []
+    @State private var isDevicesExpanded: Bool = false
     @State private var renamingTopic: TopicItem?
     @State private var renameText: String = ""
     @State private var deletingTopic: TopicItem?
@@ -192,13 +212,20 @@ struct SessionsDrawerView: View {
             emptyListPlaceholder
         } else {
             ForEach(sections) { section in
-                let isCollapsed = collapsedBuckets.contains(section.bucket)
+                let isCollapsed = isBucketCollapsed(section)
                 statusSectionHeader(section: section, isCollapsed: isCollapsed)
-                    .padding(.top, section.id == sections.first?.id ? 4 : 16)
+                    .padding(.top, section.id == sections.first?.id ? 4 : 14)
 
                 if !isCollapsed {
                     if section.bucket == .recent {
                         recentSubgroupedRows(section.items)
+                    } else if section.bucket == .pinned {
+                        cappedTopicRows(
+                            items: section.items,
+                            groupKey: "bucket-pinned",
+                            limit: Self.defaultPinnedLimit,
+                            showProjectPill: true
+                        )
                     } else {
                         ForEach(section.items) { topic in
                             sessionRow(topic, showProjectPill: true)
@@ -209,12 +236,23 @@ struct SessionsDrawerView: View {
         }
     }
 
+    private func isBucketCollapsed(_ section: TopicStatusSection) -> Bool {
+        if let explicit = bucketToggles[section.bucket] {
+            return explicit
+        }
+        if section.bucket == .failed {
+            let hasActive = section.items.contains { $0.id == appState.activeTopicId }
+            return !hasActive && section.items.count > 2
+        }
+        return false
+    }
+
     private func statusSectionHeader(section: TopicStatusSection, isCollapsed: Bool) -> some View {
         Button {
             withAnimation(OCMotion.layout) {
-                if isCollapsed { collapsedBuckets.remove(section.bucket) }
-                else { collapsedBuckets.insert(section.bucket) }
+                bucketToggles[section.bucket] = !isCollapsed
             }
+            appState.hapticSelectionNonce &+= 1
         } label: {
             HStack(spacing: 6) {
                 Text(bucketLabel(section.bucket))
@@ -238,19 +276,132 @@ struct SessionsDrawerView: View {
         .buttonStyle(.plain)
     }
 
+    private func isDateGroupCollapsed(_ group: DateBucket, firstKey: RecentDateGroup?) -> Bool {
+        if let explicit = dateGroupToggles[group.key] {
+            return explicit
+        }
+        if group.key == .today || group.key == firstKey {
+            return false
+        }
+        if group.items.contains(where: { $0.id == appState.activeTopicId }) {
+            return false
+        }
+        return true
+    }
+
     @ViewBuilder
     private func recentSubgroupedRows(_ items: [TopicItem]) -> some View {
         let grouped = splitRecentByDate(items)
-        ForEach(grouped, id: \.label) { group in
-            Text(group.label)
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(theme.textMuted)
+        let firstKey = grouped.first?.key
+        ForEach(grouped) { group in
+            let isCollapsed = isDateGroupCollapsed(group, firstKey: firstKey)
+            Button {
+                withAnimation(OCMotion.layout) {
+                    dateGroupToggles[group.key] = !isCollapsed
+                }
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(theme.textMuted.opacity(0.85))
+                        .frame(width: 10)
+                    Text(group.key.label)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textMuted)
+                    Text("\(group.items.count)")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(theme.textMuted.opacity(0.85))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 0.5)
+                        .background(theme.bgTileInset.opacity(0.85), in: Capsule())
+                    Spacer()
+                }
                 .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-            ForEach(group.items) { topic in
-                sessionRow(topic, showProjectPill: true)
+                .padding(.top, group.key == firstKey ? 4 : 8)
+                .padding(.bottom, 4)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+
+            if !isCollapsed {
+                cappedTopicRows(
+                    items: group.items,
+                    groupKey: "date-\(group.key.rawValue)",
+                    limit: Self.defaultRecentGroupLimit,
+                    showProjectPill: true
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cappedTopicRows(
+        items: [TopicItem],
+        groupKey: String,
+        limit: Int,
+        showProjectPill: Bool
+    ) -> some View {
+        let isExpanded = expandedRowGroups.contains(groupKey)
+        let visible: [TopicItem] = {
+            if isExpanded || items.count <= limit { return items }
+            var head = Array(items.prefix(limit))
+            if let activeId = appState.activeTopicId,
+               !head.contains(where: { $0.id == activeId }),
+               let activeItem = items.first(where: { $0.id == activeId }) {
+                head.insert(activeItem, at: 0)
+            }
+            return head
+        }()
+        let hiddenCount = max(0, items.count - visible.count)
+
+        ForEach(visible) { topic in
+            sessionRow(topic, showProjectPill: showProjectPill)
+        }
+
+        if hiddenCount > 0 {
+            Button {
+                withAnimation(OCMotion.layout) {
+                    expandedRowGroups.insert(groupKey)
+                }
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("展开其余 \(hiddenCount) 条")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(theme.textMuted)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(theme.bgTile.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+            .padding(.bottom, 2)
+        } else if isExpanded && items.count > limit {
+            Button {
+                withAnimation(OCMotion.layout) {
+                    expandedRowGroups.remove(groupKey)
+                }
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("收起")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                }
+                .foregroundStyle(theme.textMuted)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -264,11 +415,16 @@ struct SessionsDrawerView: View {
         } else {
             ForEach(appState.projects) { project in
                 let pTopics = effective.filter { appState.project(for: $0)?.id == project.id }
-                let isCollapsed = collapsedProjects.contains(project.id)
                 let dots = TopicGrouping.activityDots(for: pTopics, liveRuns: appState.liveRuns)
+                let isCollapsed = isProjectCollapsed(
+                    project,
+                    topics: pTopics,
+                    dots: dots,
+                    totalProjects: appState.projects.count
+                )
 
                 projectHeader(project: project, count: pTopics.count, dots: dots, isCollapsed: isCollapsed)
-                    .padding(.top, project.id == appState.projects.first?.id ? 6 : 14)
+                    .padding(.top, project.id == appState.projects.first?.id ? 6 : 12)
 
                 if !isCollapsed {
                     if pTopics.isEmpty {
@@ -278,9 +434,12 @@ struct SessionsDrawerView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 6)
                     } else {
-                        ForEach(pTopics) { topic in
-                            sessionRow(topic, showProjectPill: false)
-                        }
+                        cappedTopicRows(
+                            items: pTopics,
+                            groupKey: "proj-\(project.id)",
+                            limit: Self.defaultProjectLimit,
+                            showProjectPill: false
+                        )
                     }
                 }
             }
@@ -288,8 +447,12 @@ struct SessionsDrawerView: View {
             let unassigned = effective.filter { appState.project(for: $0) == nil }
             if !unassigned.isEmpty {
                 let dots = TopicGrouping.activityDots(for: unassigned, liveRuns: appState.liveRuns)
+                let hasActiveUnassigned = unassigned.contains { $0.id == appState.activeTopicId }
+                let unassignedCollapsed = unassignedCollapsedOverride
+                    ?? (!appState.projects.isEmpty && dots.isEmpty && !hasActiveUnassigned)
                 Button {
-                    withAnimation(OCMotion.layout) { isUnassignedCollapsed.toggle() }
+                    withAnimation(OCMotion.layout) { unassignedCollapsedOverride = !unassignedCollapsed }
+                    appState.hapticSelectionNonce &+= 1
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "tray")
@@ -304,11 +467,11 @@ struct SessionsDrawerView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(theme.bgTileInset, in: Capsule())
-                        if isUnassignedCollapsed && !dots.isEmpty {
+                        if unassignedCollapsed && !dots.isEmpty {
                             OCActivityDots(dots: dots)
                         }
                         Spacer()
-                        Image(systemName: isUnassignedCollapsed ? "chevron.right" : "chevron.down")
+                        Image(systemName: unassignedCollapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 10.5))
                             .foregroundStyle(theme.textMuted)
                     }
@@ -317,24 +480,45 @@ struct SessionsDrawerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 16)
+                .padding(.top, 14)
 
-                if !isUnassignedCollapsed {
-                    ForEach(unassigned) { topic in
-                        sessionRow(topic, showProjectPill: false)
-                    }
+                if !unassignedCollapsed {
+                    cappedTopicRows(
+                        items: unassigned,
+                        groupKey: "proj-unassigned",
+                        limit: Self.defaultProjectLimit,
+                        showProjectPill: false
+                    )
                 }
             }
         }
+    }
+
+    private func isProjectCollapsed(
+        _ project: ProjectItem,
+        topics: [TopicItem],
+        dots: ProjectActivityDots,
+        totalProjects: Int
+    ) -> Bool {
+        if let explicit = projectToggles[project.id] {
+            return explicit
+        }
+        if totalProjects <= 1 || !dots.isEmpty {
+            return false
+        }
+        if topics.contains(where: { $0.id == appState.activeTopicId }) {
+            return false
+        }
+        return true
     }
 
     private func projectHeader(project: ProjectItem, count: Int, dots: ProjectActivityDots, isCollapsed: Bool) -> some View {
         HStack(spacing: 6) {
             Button {
                 withAnimation(OCMotion.layout) {
-                    if isCollapsed { collapsedProjects.remove(project.id) }
-                    else { collapsedProjects.insert(project.id) }
+                    projectToggles[project.id] = !isCollapsed
                 }
+                appState.hapticSelectionNonce &+= 1
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
@@ -596,17 +780,21 @@ struct SessionsDrawerView: View {
         }
     }
 
-    private struct DateBucket {
-        let label: String
+    private struct DateBucket: Identifiable {
+        let key: RecentDateGroup
         let items: [TopicItem]
+        var id: RecentDateGroup { key }
     }
 
     private func splitRecentByDate(_ items: [TopicItem]) -> [DateBucket] {
         let calendar = Calendar.current
         let now = Date()
+        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: now)
+        let thirtyDaysAgo = calendar.date(byAdding: .day, value: -30, to: now)
         var today: [TopicItem] = []
         var yesterday: [TopicItem] = []
         var week: [TopicItem] = []
+        var month: [TopicItem] = []
         var older: [TopicItem] = []
 
         for item in items {
@@ -615,17 +803,20 @@ struct SessionsDrawerView: View {
                 today.append(item)
             } else if calendar.isDateInYesterday(date) {
                 yesterday.append(item)
-            } else if let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: now), date >= sevenDaysAgo {
+            } else if let sevenDaysAgo, date >= sevenDaysAgo {
                 week.append(item)
+            } else if let thirtyDaysAgo, date >= thirtyDaysAgo {
+                month.append(item)
             } else {
                 older.append(item)
             }
         }
         var result: [DateBucket] = []
-        if !today.isEmpty { result.append(DateBucket(label: "今天", items: today)) }
-        if !yesterday.isEmpty { result.append(DateBucket(label: "昨天", items: yesterday)) }
-        if !week.isEmpty { result.append(DateBucket(label: "7 天内", items: week)) }
-        if !older.isEmpty { result.append(DateBucket(label: "更早", items: older)) }
+        if !today.isEmpty { result.append(DateBucket(key: .today, items: today)) }
+        if !yesterday.isEmpty { result.append(DateBucket(key: .yesterday, items: yesterday)) }
+        if !week.isEmpty { result.append(DateBucket(key: .week, items: week)) }
+        if !month.isEmpty { result.append(DateBucket(key: .month, items: month)) }
+        if !older.isEmpty { result.append(DateBucket(key: .older, items: older)) }
         return result
     }
 }

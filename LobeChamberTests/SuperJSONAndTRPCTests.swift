@@ -195,21 +195,33 @@ final class SuperJSONAndTRPCTests: XCTestCase {
     }
 
     func testRetryPolicyAndNetworkErrorMapping() {
-        // Pre-connect / TLS handshake failures are safe to retry for both GET and POST
+        // Pre-send (DNS / TCP connect / TLS handshake) failures are safe to retry for both GET and POST
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.secureConnectionFailed), isIdempotent: true))
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.secureConnectionFailed), isIdempotent: false))
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotConnectToHost), isIdempotent: true))
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotConnectToHost), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: true))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: false))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: true))
+        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: false))
 
-        // Post-connect / transient lookup errors retry only on idempotent requests (never POST mutations)
+        // Post-connect -1005 / -1001 retry directly only on idempotent requests (non-idempotent use server-state probe)
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.networkConnectionLost), isIdempotent: true))
         XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.networkConnectionLost), isIdempotent: false))
         XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.timedOut), isIdempotent: true))
         XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.timedOut), isIdempotent: false))
-        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: true))
-        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.cannotFindHost), isIdempotent: false))
-        XCTAssertTrue(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: true))
-        XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.dnsLookupFailed), isIdempotent: false))
+
+        // -1005 wrapping SSL stream domain (3) is treated as a pre-send TLS handshake abort
+        let sslLost = URLError(.networkConnectionLost, userInfo: ["_kCFStreamErrorDomainKey": 3])
+        XCTAssertTrue(TRPCClient.isHandshakeError(sslLost))
+        XCTAssertTrue(TRPCClient.isRetryable(error: sslLost, isIdempotent: false))
+
+        // Ambiguous transport error classifier covers -1005, -1001, and 502/503/504 for deduplicated execAgent retry
+        XCTAssertTrue(TRPCClient.isAmbiguousTransportError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(TRPCClient.isAmbiguousTransportError(APIError.httpError(statusCode: 502, message: "Bad Gateway")))
+        XCTAssertTrue(TRPCClient.isAmbiguousTransportError(APIError.networkError("网络连接已中断（-1005），请重试。")))
+        XCTAssertFalse(TRPCClient.isAmbiguousTransportError(APIError.httpError(statusCode: 400, message: "Bad Request")))
+        XCTAssertFalse(TRPCClient.isAmbiguousTransportError(APIError.offline))
 
         // Non-retryable & cancellation
         XCTAssertFalse(TRPCClient.isRetryable(error: URLError(.notConnectedToInternet), isIdempotent: true))
@@ -254,7 +266,7 @@ final class SuperJSONAndTRPCTests: XCTestCase {
     func testDefaultURLSessionConfigAndSetCookieMerge() throws {
         let store = SessionStore(keychain: KeychainStore(service: "test.service.config"))
         let client = TRPCClient(sessionStore: store)
-        XCTAssertEqual(client.urlSession.configuration.httpMaximumConnectionsPerHost, 1)
+        XCTAssertEqual(client.urlSession.configuration.httpMaximumConnectionsPerHost, 2)
         XCTAssertFalse(client.urlSession.configuration.waitsForConnectivity)
         XCTAssertFalse(client.urlSession.configuration.httpShouldSetCookies)
         XCTAssertEqual(client.wsSession.configuration.httpMaximumConnectionsPerHost, 6)
@@ -289,5 +301,35 @@ final class SuperJSONAndTRPCTests: XCTestCase {
         XCTAssertEqual(parsed.first(where: { $0.name == "locale" })?.value, "zh-CN")
         XCTAssertEqual(parsed.first(where: { $0.name == "__Secure-better-auth.session_token" })?.value, "tok_merged")
         XCTAssertEqual(parsed.first(where: { $0.name == "__Host-csrf" })?.value, "csrf_val")
+    }
+
+    @MainActor
+    func testModelAccentDistinctFamilies() {
+        let darkTheme = AppTheme.resolve(preset: .porcelain, colorScheme: .dark)
+        let claude = ModelAccent.resolve(modelId: "group/claude-opus-5-5", theme: darkTheme)
+        let gpt = ModelAccent.resolve(modelId: "group/gpt-6.3-astra", theme: darkTheme)
+        let gemini = ModelAccent.resolve(modelId: "group/gemini-4-neon", theme: darkTheme)
+        let deepseek = ModelAccent.resolve(modelId: "group/deepseek-flash", theme: darkTheme)
+        let engineering = ModelAccent.resolve(modelId: "group/engineering", theme: darkTheme)
+
+        XCTAssertEqual(claude.key, "claude")
+        XCTAssertEqual(gpt.key, "openai")
+        XCTAssertEqual(gemini.key, "gemini")
+        XCTAssertEqual(gemini.gradientColors.count, 3)
+        XCTAssertEqual(deepseek.key, "deepseek")
+        XCTAssertEqual(engineering.key, "engineering")
+        XCTAssertEqual(Set([claude.key, gpt.key, gemini.key, deepseek.key, engineering.key]).count, 5)
+    }
+
+    func testReasoningEffortIntensityMonotonic() {
+        let ordered: [ReasoningEffort] = [.none, .low, .medium, .high, .xhigh, .max]
+        for idx in 1..<ordered.count {
+            XCTAssertGreaterThan(
+                ReasoningEffortSlider.intensity(for: ordered[idx]),
+                ReasoningEffortSlider.intensity(for: ordered[idx - 1])
+            )
+        }
+        XCTAssertEqual(ReasoningEffortSlider.barCount(for: .none), 0)
+        XCTAssertEqual(ReasoningEffortSlider.barCount(for: .max), 4)
     }
 }

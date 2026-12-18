@@ -31,6 +31,7 @@ struct ChatScreenView: View {
     @State private var renameDraft: String = ""
     @State private var isDeleteConfirmPresented: Bool = false
     @State private var pendingDeleteTurn: NormalizedTurn?
+    @State private var keyboard = KeyboardObserver()
 
     private let topSentinelID = "chat-top-sentinel"
     private let bottomSentinelID = "chat-bottom-sentinel"
@@ -114,9 +115,15 @@ struct ChatScreenView: View {
                 syncErrorBanner(syncErr)
             }
             transcriptArea
-            ComposerView(appState: appState)
+            ComposerView(appState: appState, keyboardHeight: keyboard.height)
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(theme.bgCanvas.ignoresSafeArea())
+        .onChange(of: keyboard.isVisible) { wasVisible, isVisible in
+            if !wasVisible && isVisible && isPinnedToBottom {
+                appState.scrollToBottomNonce &+= 1
+            }
+        }
         .confirmationDialog(
             "确定删除这条消息？",
             isPresented: Binding(

@@ -154,6 +154,8 @@ final class AppState {
     var isContextUsagePresented: Bool = false
     var isCapabilitySheetPresented: Bool = false
     var isModelPickerPresented: Bool = false
+    var isReasoningSliderPresented: Bool = false
+    @ObservationIgnored var isSuppressingEdgeSwipe: Bool = false
     var isDevicesSheetPresented: Bool = false
     var isDiagnosticsSheetPresented: Bool = false
     var editingProject: ProjectItem?
@@ -211,6 +213,10 @@ final class AppState {
     private var messageLRUOrder: [String] = []
     private let maxCachedTopics = 50
     private var devicePollTask: Task<Void, Never>?
+    private var keepaliveTask: Task<Void, Never>?
+    private var foregroundRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastForegroundRefreshAt: Date = .distantPast
+    @ObservationIgnored private var isRefreshingTopics: Bool = false
     private var toastDismissTask: Task<Void, Never>?
     private var isUnauthorizedHalted: Bool = false
     var isConnectionWarmed: Bool = false
@@ -661,6 +667,7 @@ final class AppState {
                 isConnectionWarmed = true
                 authPhase = .signedIn(user)
                 await DiagnosticsLogger.shared.log("auth", "Session verified")
+                startConnectionKeepalive()
                 startDevicePolling()
                 await refreshWorkspaceData(silent: false)
                 await restoreActiveTopicIfNeeded()
@@ -675,6 +682,7 @@ final class AppState {
             UserDefaults.standard.removeObject(forKey: Self.lastSignedInUserIdKey)
             authPhase = .signedOut
             hasCachedSession = false
+            stopConnectionKeepalive()
             stopDevicePolling()
         } catch {
             await DiagnosticsLogger.shared.log("auth", "Bootstrap network error: \(error.localizedDescription)")
@@ -715,11 +723,13 @@ final class AppState {
         messagesError = nil
         authPhase = .signedIn(user)
         await DiagnosticsLogger.shared.log("auth", "Signed in successfully")
+        startConnectionKeepalive()
         startDevicePolling()
         await refreshWorkspaceData(silent: false)
     }
 
     func signOut(clearLocalCache: Bool = true) async {
+        stopConnectionKeepalive()
         stopDevicePolling()
         stopAllLiveRuns()
         clock.pause()
@@ -779,6 +789,8 @@ final class AppState {
         isSavingEdit = false
         editError = nil
         isVisualModeEnabled = false
+        isReasoningSliderPresented = false
+        isSuppressingEdgeSwipe = false
         oneShotToolHints = []
         cachedUser = nil
         hasCachedSession = false
@@ -790,6 +802,7 @@ final class AppState {
     func handleUnauthorized(_ error: Error) {
         guard !isUnauthorizedHalted else { return }
         isUnauthorizedHalted = true
+        stopConnectionKeepalive()
         stopDevicePolling()
         stopAllLiveRuns()
         clock.pause()
@@ -804,6 +817,7 @@ final class AppState {
             if case .connectionError = authPhase {
                 Task { await bootstrap() }
             } else if case .signedIn = authPhase, !isUnauthorizedHalted {
+                startConnectionKeepalive()
                 startDevicePolling()
                 let activeClients = Array(streamClients.values)
                 if !activeClients.isEmpty {
@@ -813,15 +827,25 @@ final class AppState {
                         }
                     }
                 }
-                Task { [weak self] in
-                    guard let self else { return }
-                    await self.refreshDevicesAndStatus()
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard !Task.isCancelled else { return }
-                    await self.refreshTopicsOnly(silent: true)
+                let now = Date()
+                if now.timeIntervalSince(lastForegroundRefreshAt) >= 2.0 {
+                    lastForegroundRefreshAt = now
+                    foregroundRefreshTask?.cancel()
+                    foregroundRefreshTask = Task { [weak self] in
+                        guard let self else { return }
+                        _ = await self.trpc.ensureWarmConnection(maxIdleSeconds: 6.5, timeout: 5.0)
+                        guard !Task.isCancelled else { return }
+                        await self.refreshDevicesAndStatus()
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await self.refreshTopicsOnly(silent: true)
+                    }
                 }
             }
         } else {
+            foregroundRefreshTask?.cancel()
+            foregroundRefreshTask = nil
+            stopConnectionKeepalive()
             stopDevicePolling()
         }
     }
@@ -1117,6 +1141,9 @@ final class AppState {
     }
 
     func refreshTopicsOnly(silent: Bool = true) async {
+        if isRefreshingTopics && silent { return }
+        isRefreshingTopics = true
+        defer { isRefreshingTopics = false }
         let client = api
         async let recentRes = captureResult { try await client.getRecentTopics(limit: 50) }
         async let allRes = captureResult { try await client.getTopics(agentId: nil, sortBy: "updatedAt", pageSize: 80) }
@@ -1411,6 +1438,26 @@ final class AppState {
         } catch {
             await DiagnosticsLogger.shared.log("connectors", "Failed: \(error.localizedDescription)")
         }
+    }
+
+    func startConnectionKeepalive() {
+        keepaliveTask?.cancel()
+        keepaliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, let self, self.isSceneActive else { break }
+                if case .signedIn = self.authPhase, !self.isUnauthorizedHalted {
+                    if self.trpc.secondsSinceLastActivity >= 7.0 {
+                        _ = await self.trpc.probeWarmConnection(timeout: 5.0)
+                    }
+                }
+            }
+        }
+    }
+
+    func stopConnectionKeepalive() {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
     }
 
     func startDevicePolling() {

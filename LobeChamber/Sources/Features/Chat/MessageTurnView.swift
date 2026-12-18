@@ -102,20 +102,6 @@ struct MessageTurnView: View {
                 .lineSpacing(5)
                 .foregroundStyle(theme.textPrimary)
                 .focused($isEditFocused)
-                .toolbar {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        if isEditFocused {
-                            Spacer()
-                            Button {
-                                isEditFocused = false
-                                dismissGlobalKeyboard()
-                            } label: {
-                                Label("收起", systemImage: "keyboard.chevron.compact.down")
-                                    .font(.system(size: 14, weight: .medium))
-                            }
-                        }
-                    }
-                }
                 .disabled(appState.isSavingEdit)
 
             if let editError = appState.editError, !editError.isEmpty {
@@ -135,6 +121,7 @@ struct MessageTurnView: View {
             HStack(spacing: 8) {
                 Button("取消") {
                     isEditFocused = false
+                    dismissGlobalKeyboard()
                     appState.cancelEditingMessage()
                 }
                 .font(.system(size: 13, weight: .medium))
@@ -143,6 +130,21 @@ struct MessageTurnView: View {
                 .frame(minHeight: 34)
                 .buttonStyle(OCTactileButtonStyle())
                 .disabled(appState.isSavingEdit)
+
+                if isEditFocused {
+                    Button {
+                        isEditFocused = false
+                        dismissGlobalKeyboard()
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(theme.bgTile, in: Circle())
+                    }
+                    .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("收起键盘")
+                }
 
                 Spacer(minLength: 4)
 
@@ -184,6 +186,7 @@ struct MessageTurnView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .ocSurfaceRaised(cornerRadius: 18, isFocused: true)
+        .background(KeyboardKeepOpenRegion())
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 isEditFocused = true

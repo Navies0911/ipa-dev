@@ -712,10 +712,20 @@ extension AppState {
 
         let taskKey = currentKey
         let capturedOptimisticMsgId = optimisticLocalMessageId
+        let knownTopicIdsBeforeSend: Set<String> = isNewTopic ? Set(topics.map(\.id)) : []
+        let previousOperationId: String? = topicId.flatMap { tid in
+            let liveOp = liveRuns[tid]?.operationId
+            if let liveOp, !liveOp.isEmpty { return liveOp }
+            return topics.first(where: { $0.id == tid })?.metadata?.runningOperation?.operationId
+        }
         let task = Task { [weak self] in
             guard let self else { return }
             var didStartRemoteRun = false
             do {
+                // Ensure the HTTP/2 connection is warm before sending mutations after an idle pause.
+                _ = await self.trpc.ensureWarmConnection(maxIdleSeconds: 6.5, timeout: 5.0)
+                try Task.checkCancellation()
+
                 // Ensure any pending selectModel write finishes before validating server state.
                 await self.modelSyncTask?.value
                 try Task.checkCancellation()
@@ -762,7 +772,15 @@ extension AppState {
                     }
                 }
 
-                let response = try await self.api.execAgent(request)
+                let sendStartedAt = Date()
+                let response = try await self.executeAgentWithRecovery(
+                    request: request,
+                    startedAt: sendStartedAt,
+                    isNewTopic: isNewTopic,
+                    placeholder: placeholder,
+                    knownTopicIdsBeforeSend: knownTopicIdsBeforeSend,
+                    previousOperationId: previousOperationId
+                )
                 didStartRemoteRun = true
                 let resolvedTopicId = response.topicId
                 let opId = response.operationId
@@ -880,16 +898,22 @@ extension AppState {
                     }
                 }
 
-                // Ensure gateway URL is populated before starting stream
-                await self.ensureAgentGatewayURL()
-
-                // Connect Gateway WS stream (or safety polling inside GatewayStreamClient)
-                if !steer || self.streamClients[resolvedTopicId] == nil {
-                    self.startGatewayStream(
-                        topicId: resolvedTopicId,
-                        operationId: opId,
-                        initialToken: response.token
-                    )
+                // Connect Gateway WS stream (or safety polling inside GatewayStreamClient).
+                // When an ambiguous-send recovery detects the run already settled without an active opId,
+                // refresh messages directly instead of opening an empty operation stream.
+                if opId.isEmpty {
+                    await self.loadMessages(forTopicId: resolvedTopicId, forceRemote: true)
+                    self.liveRuns.removeValue(forKey: currentKey)
+                    await self.refreshTopicsOnly(silent: true)
+                } else {
+                    await self.ensureAgentGatewayURL()
+                    if !steer || self.streamClients[resolvedTopicId] == nil {
+                        self.startGatewayStream(
+                            topicId: resolvedTopicId,
+                            operationId: opId,
+                            initialToken: response.token
+                        )
+                    }
                 }
                 self.execTasks.removeValue(forKey: currentKey)
                 self.updateClockState()
@@ -946,6 +970,184 @@ extension AppState {
             }
         }
         execTasks[taskKey] = task
+    }
+
+    private enum AmbiguousSendProbeResult {
+        case found(ExecAgentResponse)
+        case notStarted
+        case unreachable
+    }
+
+    /// Executes `aiAgent.execAgent` with deduplication-safe recovery on ambiguous transport
+    /// drops (e.g. -1005 on a silently-closed idle HTTP/2 socket or -1001/502/503/504).
+    /// Always checks server state before retrying so a message is never double-submitted.
+    private func executeAgentWithRecovery(
+        request: ExecAgentRequest,
+        startedAt: Date,
+        isNewTopic: Bool,
+        placeholder: String?,
+        knownTopicIdsBeforeSend: Set<String>,
+        previousOperationId: String?
+    ) async throws -> ExecAgentResponse {
+        let maxAttempts = 3
+        for attempt in 1...maxAttempts {
+            do {
+                if attempt > 1 {
+                    _ = await trpc.ensureWarmConnection(maxIdleSeconds: 2.0, timeout: 5.0)
+                    try Task.checkCancellation()
+                }
+                return try await api.execAgent(request)
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw error
+                }
+                if let apiErr = error as? APIError, apiErr.isUnauthorized {
+                    throw apiErr
+                }
+                guard attempt < maxAttempts, TRPCClient.isAmbiguousTransportError(error) else {
+                    throw error
+                }
+                await DiagnosticsLogger.shared.log(
+                    "exec",
+                    "execAgent transport drop (attempt \(attempt)/\(maxAttempts)): \(error.localizedDescription); verifying server state"
+                )
+                await trpc.flushIdleConnections()
+                try await Task.sleep(for: .milliseconds(350))
+                try Task.checkCancellation()
+
+                _ = await trpc.probeWarmConnection(timeout: 5.0)
+                try Task.checkCancellation()
+
+                var probe = await probeAlreadyStartedRun(
+                    request: request,
+                    startedAt: startedAt,
+                    isNewTopic: isNewTopic,
+                    placeholder: placeholder,
+                    knownTopicIdsBeforeSend: knownTopicIdsBeforeSend,
+                    previousOperationId: previousOperationId
+                )
+                if case .unreachable = probe {
+                    try await Task.sleep(for: .milliseconds(600))
+                    try Task.checkCancellation()
+                    await trpc.flushIdleConnections()
+                    _ = await trpc.probeWarmConnection(timeout: 5.0)
+                    probe = await probeAlreadyStartedRun(
+                        request: request,
+                        startedAt: startedAt,
+                        isNewTopic: isNewTopic,
+                        placeholder: placeholder,
+                        knownTopicIdsBeforeSend: knownTopicIdsBeforeSend,
+                        previousOperationId: previousOperationId
+                    )
+                }
+
+                switch probe {
+                case .found(let recovered):
+                    await DiagnosticsLogger.shared.log(
+                        "exec",
+                        "Recovered already-started run topic=\(recovered.topicId) op=\(recovered.operationId)"
+                    )
+                    return recovered
+                case .notStarted:
+                    await DiagnosticsLogger.shared.log(
+                        "exec",
+                        "Confirmed not started on server; retrying execAgent (\(attempt + 1)/\(maxAttempts))"
+                    )
+                    continue
+                case .unreachable:
+                    throw error
+                }
+            }
+        }
+        throw APIError.networkError("发送失败，请重试。")
+    }
+
+    private func probeAlreadyStartedRun(
+        request: ExecAgentRequest,
+        startedAt: Date,
+        isNewTopic: Bool,
+        placeholder: String?,
+        knownTopicIdsBeforeSend: Set<String>,
+        previousOperationId: String?
+    ) async -> AmbiguousSendProbeResult {
+        let cutoff = startedAt.addingTimeInterval(-5)
+        let trimmedPrompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !isNewTopic, let tid = request.topicId, !tid.isEmpty {
+            let recentTopics = try? await api.getRecentTopics(limit: 15)
+            let remoteMessages = try? await api.getMessages(agentId: request.agentId, topicId: tid)
+            if recentTopics == nil && remoteMessages == nil {
+                return .unreachable
+            }
+            if let topic = recentTopics?.first(where: { $0.id == tid }),
+               let ro = topic.metadata?.runningOperation,
+               !ro.operationId.isEmpty,
+               ro.operationId != previousOperationId,
+               !settledOperationIds.contains(ro.operationId) {
+                return .found(ExecAgentResponse(
+                    operationId: ro.operationId,
+                    topicId: tid,
+                    assistantMessageId: ro.assistantMessageId
+                ))
+            }
+            if let remoteMessages {
+                let recentUser = remoteMessages.reversed().first { msg in
+                    msg.role == "user"
+                        && (msg.createdAt ?? .distantPast) >= cutoff
+                        && (trimmedPrompt.isEmpty || msg.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrompt)
+                }
+                let recentAssistant = remoteMessages.reversed().first { msg in
+                    (msg.role == "assistant" || msg.role == "assistantGroup")
+                        && (msg.createdAt ?? .distantPast) >= cutoff
+                }
+                if recentUser != nil && (recentAssistant != nil || request.steer) {
+                    return .found(ExecAgentResponse(
+                        operationId: "",
+                        topicId: tid,
+                        assistantMessageId: recentAssistant?.id,
+                        userMessageId: recentUser?.id
+                    ))
+                }
+                if let parentId = request.parentMessageId,
+                   let branchAssistant = recentAssistant,
+                   branchAssistant.parentId == parentId {
+                    return .found(ExecAgentResponse(
+                        operationId: "",
+                        topicId: tid,
+                        assistantMessageId: branchAssistant.id
+                    ))
+                }
+            }
+            return .notStarted
+        }
+
+        guard let recentTopics = try? await api.getRecentTopics(limit: 10) else {
+            return .unreachable
+        }
+        let candidates = recentTopics.filter { topic in
+            !knownTopicIdsBeforeSend.contains(topic.id)
+                && (topic.createdAt ?? topic.updatedAt ?? .distantPast) >= cutoff
+        }
+        for topic in candidates {
+            if let ro = topic.metadata?.runningOperation,
+               !ro.operationId.isEmpty,
+               !settledOperationIds.contains(ro.operationId) {
+                return .found(ExecAgentResponse(
+                    operationId: ro.operationId,
+                    topicId: topic.id,
+                    assistantMessageId: ro.assistantMessageId
+                ))
+            }
+            if let placeholder, !placeholder.isEmpty,
+               topic.title?.trimmingCharacters(in: .whitespacesAndNewlines) == placeholder {
+                return .found(ExecAgentResponse(operationId: "", topicId: topic.id))
+            }
+            if let msgs = try? await api.getMessages(agentId: request.agentId, topicId: topic.id),
+               msgs.contains(where: { $0.role == "user" && $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrompt }) {
+                return .found(ExecAgentResponse(operationId: "", topicId: topic.id))
+            }
+        }
+        return .notStarted
     }
 
     func attachToExistingOperation(topicId: String, operationId: String) {

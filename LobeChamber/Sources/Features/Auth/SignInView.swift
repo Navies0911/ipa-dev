@@ -58,20 +58,6 @@ struct SignInView: View {
             .scrollDismissesKeyboard(.immediately)
         }
         .background(KeyboardDismissTapInstaller().allowsHitTesting(false))
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                if focusedField != nil {
-                    Spacer()
-                    Button {
-                        focusedField = nil
-                        dismissGlobalKeyboard()
-                    } label: {
-                        Label("收起", systemImage: "keyboard.chevron.compact.down")
-                            .font(.system(size: 14, weight: .medium))
-                    }
-                }
-            }
-        }
         .onAppear {
             if serverURLInput.isEmpty && !appState.currentServerURL.isEmpty {
                 serverURLInput = appState.currentServerURL

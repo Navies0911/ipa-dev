@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct ComposerView: View {
     @Bindable var appState: AppState
+    var keyboardHeight: CGFloat = 0
     @Environment(\.appTheme) private var theme
 
     @State private var dictation = SpeechDictationController()
@@ -12,7 +13,22 @@ struct ComposerView: View {
     @State private var isPhotoPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var isCameraPresented: Bool = false
+    @State private var previewEffort: ReasoningEffort? = nil
     @FocusState private var isInputFocused: Bool
+
+    private var modelAccent: ModelAccent {
+        ModelAccent.resolve(modelId: appState.activeModel?.id, theme: theme)
+    }
+
+    private var displayedEffort: ReasoningEffort {
+        previewEffort ?? appState.activeReasoningEffort
+    }
+
+    private var composerGlowIntensity: Double {
+        guard appState.activeModel?.isDirectFlagship == true else { return 1.0 }
+        let base = 0.85 + ReasoningEffortSlider.intensity(for: displayedEffort) * 0.40
+        return previewEffort != nil ? min(1.32, base * 1.08) : base
+    }
 
     private var hasText: Bool {
         !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -37,6 +53,41 @@ struct ComposerView: View {
                     applySlashCommand(cmd)
                 }
                 .padding(.horizontal, 12)
+            } else if appState.isReasoningSliderPresented,
+                      let model = appState.activeModel,
+                      model.isDirectFlagship {
+                ReasoningEffortSlider(
+                    levels: model.supportedReasoningEfforts,
+                    selection: appState.activeReasoningEffort,
+                    accent: modelAccent,
+                    compact: false,
+                    showHeader: true,
+                    showCloseButton: true,
+                    hapticsEnabled: appState.settings.hapticsEnabled,
+                    onPreviewChange: { previewEffort = $0 },
+                    onDragStateChange: { appState.isSuppressingEdgeSwipe = $0 },
+                    onClose: {
+                        withAnimation(OCMotion.popup) {
+                            appState.isReasoningSliderPresented = false
+                            previewEffort = nil
+                        }
+                    },
+                    onCommit: { chosen in
+                        Task { await appState.setReasoningEffort(chosen) }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 13)
+                .ocSurfaceRaised(
+                    cornerRadius: 20,
+                    isFocused: true,
+                    accent: modelAccent,
+                    glowIntensity: composerGlowIntensity
+                )
+                .padding(.horizontal, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.97, anchor: .bottom)))
+                .zIndex(5)
             }
 
             if let speechErr = dictation.errorMessage {
@@ -61,9 +112,11 @@ struct ComposerView: View {
             opaqueDualTierComposer
         }
         .padding(.top, 6)
-        .padding(.bottom, isInputFocused ? 8 : 10)
+        .padding(.bottom, keyboardHeight > 0 ? keyboardHeight + 8 : 10)
+        .background(KeyboardKeepOpenRegion())
         .background(theme.bgCanvas)
         .animation(OCMotion.popup, value: shouldShowSlashPopover)
+        .animation(OCMotion.popup, value: appState.isReasoningSliderPresented)
         .photosPicker(
             isPresented: $isPhotoPickerPresented,
             selection: $selectedPhotoItems,
@@ -92,7 +145,25 @@ struct ComposerView: View {
             }
             .ignoresSafeArea()
         }
+        .onChange(of: appState.activeModel?.id) { _, _ in
+            previewEffort = nil
+            if appState.activeModel?.isDirectFlagship != true {
+                appState.isReasoningSliderPresented = false
+            }
+        }
+        .onChange(of: appState.activeTopicId) { _, _ in
+            previewEffort = nil
+            appState.isReasoningSliderPresented = false
+        }
+        .onChange(of: shouldShowSlashPopover) { _, showing in
+            if showing {
+                appState.isReasoningSliderPresented = false
+            }
+        }
         .onDisappear {
+            appState.isSuppressingEdgeSwipe = false
+            appState.isReasoningSliderPresented = false
+            previewEffort = nil
             if dictation.isRecording {
                 dictation.stop()
             }
@@ -101,13 +172,21 @@ struct ComposerView: View {
 
     // MARK: - Opaque Dual-Tier Floating Composer
     private var opaqueDualTierComposer: some View {
-        VStack(spacing: 0) {
+        let isHighlighted = isInputFocused || appState.isReasoningSliderPresented
+        return VStack(spacing: 0) {
             topContextStrips
             inputTierRow
             utilityTierRow
         }
-        .ocSurfaceRaised(cornerRadius: 24, isFocused: isInputFocused)
-        .animation(OCMotion.layout, value: isInputFocused)
+        .ocSurfaceRaised(
+            cornerRadius: 24,
+            isFocused: isHighlighted,
+            accent: modelAccent,
+            isGlowingActive: appState.isCurrentChatRunning,
+            glowIntensity: composerGlowIntensity
+        )
+        .animation(OCMotion.layout, value: isHighlighted)
+        .animation(.easeInOut(duration: 0.34), value: modelAccent.key)
         .padding(.horizontal, 12)
     }
 
@@ -143,7 +222,7 @@ struct ComposerView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        .foregroundStyle(theme.accentPrimary)
+                        .foregroundStyle(modelAccent.primary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(theme.bgTileInset, in: Capsule())
@@ -267,19 +346,7 @@ struct ComposerView: View {
             .font(.system(size: 16))
             .foregroundStyle(theme.textPrimary)
             .focused($isInputFocused)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    if isInputFocused {
-                        Spacer()
-                        Button {
-                            dismissKeyboard()
-                        } label: {
-                            Label("收起", systemImage: "keyboard.chevron.compact.down")
-                                .font(.system(size: 14, weight: .medium))
-                        }
-                    }
-                }
-            }
+            .tint(modelAccent.primary)
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 6)
@@ -291,6 +358,8 @@ struct ComposerView: View {
         let isRunning = appState.isCurrentChatRunning
         let canSend = hasText || hasReadyAttachments
         let showSteerSend = isRunning && canSend && appState.activeTopicId != nil
+        let showDismissKeyboard = isInputFocused || keyboardHeight > 1
+        let showDictation = !hasText || dictation.isRecording
 
         return HStack(spacing: 6) {
             attachMenuButton
@@ -302,7 +371,7 @@ struct ComposerView: View {
                     .fixedSize()
             }
             Spacer(minLength: 4)
-            if isInputFocused {
+            if showDismissKeyboard {
                 Button {
                     dismissKeyboard()
                 } label: {
@@ -317,8 +386,11 @@ struct ComposerView: View {
                 .transition(.scale(scale: 0.82).combined(with: .opacity))
                 .accessibilityLabel("收起键盘")
             }
-            dictationButton
-                .fixedSize()
+            if showDictation {
+                dictationButton
+                    .fixedSize()
+                    .transition(.scale(scale: 0.82).combined(with: .opacity))
+            }
             if showSteerSend {
                 secondaryStopButton
                     .fixedSize()
@@ -332,7 +404,7 @@ struct ComposerView: View {
         .padding(.top, 2)
         .animation(OCMotion.popup, value: hasText)
         .animation(OCMotion.popup, value: showSteerSend)
-        .animation(OCMotion.popup, value: isInputFocused)
+        .animation(OCMotion.popup, value: showDismissKeyboard)
     }
 
     private var attachMenuButton: some View {
@@ -372,6 +444,7 @@ struct ComposerView: View {
         let isMissing = !isLoading && appState.activeModel == nil
 
         return Button {
+            appState.isReasoningSliderPresented = false
             dismissKeyboard()
             if isMissing {
                 Task { await appState.refreshModels() }
@@ -379,7 +452,7 @@ struct ComposerView: View {
                 appState.isModelPickerPresented = true
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if isLoading {
                     ProgressView()
                         .scaleEffect(0.6)
@@ -394,17 +467,14 @@ struct ComposerView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                 } else if let model = appState.activeModel {
-                    if model.id.lowercased().hasPrefix("group/") {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(theme.accentPrimary)
-                    }
+                    ModelAccentDot(accent: modelAccent, size: 7, glowing: isInputFocused || appState.isCurrentChatRunning)
                     Text(model.friendlyLabel)
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
+                        .opacity(0.75)
                 }
             }
             .foregroundStyle(isMissing ? theme.statusError : (isLoading ? theme.textMuted : theme.textSecondary))
@@ -417,35 +487,43 @@ struct ComposerView: View {
     }
 
     private func reasoningEffortButton(for model: ModelItem) -> some View {
-        let active = appState.activeReasoningEffort
-        let isCustom = active != .auto
-        return Menu {
-            ForEach(model.supportedReasoningEfforts) { level in
-                Button {
-                    dismissKeyboard()
-                    Task { await appState.setReasoningEffort(level) }
-                } label: {
-                    if level == active {
-                        Label(level.label, systemImage: "checkmark")
-                    } else {
-                        Text(level.label)
-                    }
-                }
+        let active = displayedEffort
+        let isCustom = active != .auto && active != .none
+        let isOpen = appState.isReasoningSliderPresented
+        let tinted = isCustom || isOpen
+        return Button {
+            guard !model.supportedReasoningEfforts.isEmpty else { return }
+            withAnimation(OCMotion.popup) {
+                appState.isReasoningSliderPresented.toggle()
             }
+            appState.hapticSelectionNonce &+= 1
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "brain")
-                    .font(.system(size: 11, weight: .medium))
+            HStack(spacing: 5) {
+                ReasoningIntensityBars(
+                    effort: active,
+                    color: tinted ? modelAccent.primary : theme.textSecondary,
+                    inactiveColor: theme.textSeparator.opacity(theme.isDark ? 0.5 : 0.65)
+                )
                 Text(active.shortLabel)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12, weight: tinted ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(isCustom ? theme.accentPrimary : theme.textSecondary)
+            .foregroundStyle(tinted ? modelAccent.primary : theme.textSecondary)
             .padding(.horizontal, 9)
             .frame(minHeight: 34)
-            .background(isCustom ? theme.accentSoftBg : theme.bgTile, in: Capsule())
+            .background(
+                tinted ? modelAccent.softBackground(isDark: theme.isDark) : theme.bgTile,
+                in: Capsule()
+            )
+            .overlay {
+                if isOpen {
+                    Capsule()
+                        .strokeBorder(modelAccent.primary.opacity(theme.isDark ? 0.5 : 0.35), lineWidth: 1.0)
+                }
+            }
         }
-        .accessibilityLabel("推理思考等级：\(active.label)")
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.95))
+        .accessibilityLabel("推理思考等级：\(active.label)，点击拖动调节")
     }
 
     private var dictationButton: some View {
@@ -491,8 +569,10 @@ struct ComposerView: View {
         let isEnabled = isRunning || canSend
 
         return Button {
+            appState.isReasoningSliderPresented = false
+            previewEffort = nil
             if showSteerSend {
-                isInputFocused = false
+                dismissKeyboard()
                 if dictation.isRecording { dictation.stop() }
                 Task { await appState.sendCurrentComposer() }
             } else if isRunning {
@@ -501,19 +581,33 @@ struct ComposerView: View {
                     Task { await appState.stopRun(key: key) }
                 }
             } else {
-                isInputFocused = false
+                dismissKeyboard()
                 if dictation.isRecording { dictation.stop() }
                 Task { await appState.sendCurrentComposer() }
             }
         } label: {
+            let isStopOnly = isRunning && !showSteerSend
             Image(systemName: showSteerSend ? "arrow.up" : (isRunning ? "stop.fill" : "arrow.up"))
-                .font(.system(size: isRunning && !showSteerSend ? 12 : 14.5, weight: .bold))
+                .font(.system(size: isStopOnly ? 12 : 14.5, weight: .bold))
                 .contentTransition(.symbolEffect(.replace))
-                .foregroundStyle(isEnabled ? theme.accentPrimaryFg : theme.textMuted)
+                .foregroundStyle(isEnabled ? (isStopOnly ? Color.white : modelAccent.foreground) : theme.textMuted)
                 .frame(width: 34, height: 34)
-                .background(
-                    isEnabled ? theme.accentPrimary : theme.bgTileInset,
-                    in: Circle()
+                .background {
+                    if !isEnabled {
+                        Circle().fill(theme.bgTileInset)
+                    } else if isStopOnly {
+                        Circle().fill(theme.statusError)
+                    } else {
+                        Circle().fill(modelAccent.buttonGradient)
+                    }
+                }
+                .shadow(
+                    color: isEnabled
+                        ? (isStopOnly ? theme.statusError : modelAccent.glow).opacity(theme.isDark ? 0.36 : 0.24)
+                        : .clear,
+                    radius: isEnabled ? 6 : 0,
+                    x: 0,
+                    y: 2
                 )
         }
         .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))

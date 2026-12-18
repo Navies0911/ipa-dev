@@ -1,12 +1,55 @@
 import Foundation
 
+private final class NetworkActivityClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastResponseAt: Date?
+
+    func markNow() {
+        lock.lock()
+        lastResponseAt = Date()
+        lock.unlock()
+    }
+
+    func secondsSinceLast() -> TimeInterval {
+        lock.lock()
+        let ts = lastResponseAt
+        lock.unlock()
+        guard let ts else { return .infinity }
+        return max(0, Date().timeIntervalSince(ts))
+    }
+}
+
+private actor WarmProbeCoordinator {
+    private var inFlight: Task<Bool, Never>?
+
+    func run(_ operation: @escaping @Sendable () async -> Bool) async -> Bool {
+        if let existing = inFlight {
+            return await existing.value
+        }
+        let task = Task { await operation() }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        return result
+    }
+}
+
 final class TRPCClient: Sendable {
     let sessionStore: SessionStore
     let urlSession: URLSession
     let wsSession: URLSession
 
-    static let handshakeRetryDelaysSeconds: [Double] = [0.15, 0.25, 0.35, 0.5, 0.65, 0.85, 1.1, 1.4, 1.8]
-    static let transientRetryDelaysSeconds: [Double] = [0.35, 0.8, 1.6]
+    private let activityClock = NetworkActivityClock()
+    private let warmProbe = WarmProbeCoordinator()
+
+    static let handshakeRetryDelaysSeconds: [Double] = [0.12, 0.2, 0.3, 0.4, 0.55, 0.7, 0.9, 1.1, 1.4, 1.7]
+    static let transientRetryDelaysSeconds: [Double] = [0.25, 0.55, 1.0, 1.6]
+    static let retryableHTTPStatusCodes: Set<Int> = [408, 502, 503, 504]
+    static let defaultRequestTimeout: TimeInterval = 15
+
+    var secondsSinceLastActivity: TimeInterval {
+        activityClock.secondsSinceLast()
+    }
 
     init(sessionStore: SessionStore, urlSession: URLSession? = nil, wsSession: URLSession? = nil) {
         self.sessionStore = sessionStore
@@ -18,14 +61,14 @@ final class TRPCClient: Sendable {
             config.httpCookieAcceptPolicy = .never
             config.httpCookieStorage = nil
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            // Coalesce tRPC/auth requests onto a single warm HTTP/2 TLS connection per host
-            // so concurrent refreshes avoid opening extra cold sockets on reset-prone links.
-            config.httpMaximumConnectionsPerHost = 1
+            // Keep concurrency tight (2) so normal traffic multiplexes over HTTP/2 while a
+            // single silently-dropped idle socket cannot head-of-line block retries or sends.
+            config.httpMaximumConnectionsPerHost = 2
             // Surface transport/handshake errors immediately to our retry loop instead of
             // silently stalling until timeoutIntervalForResource.
             config.waitsForConnectivity = false
-            config.timeoutIntervalForRequest = 30
-            config.timeoutIntervalForResource = 90
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 75
             config.tlsMinimumSupportedProtocolVersion = .TLSv12
             self.urlSession = URLSession(configuration: config)
         }
@@ -46,7 +89,11 @@ final class TRPCClient: Sendable {
         }
     }
 
-    func queryRaw(_ procedure: String, input: JSONValue? = nil) async throws -> JSONValue {
+    func queryRaw(
+        _ procedure: String,
+        input: JSONValue? = nil,
+        timeoutInterval: TimeInterval? = nil
+    ) async throws -> JSONValue {
         let encodedInput = try SuperJSON.encodeBatchInput(input)
         let inputString = String(data: encodedInput, encoding: .utf8) ?? "{\"0\":{\"json\":null}}"
         let encodedQuery = Self.percentEncodeQueryValue(inputString)
@@ -54,10 +101,17 @@ final class TRPCClient: Sendable {
 
         var request = try await makeAuthenticatedRequest(pathOrURL: path, method: "GET")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        return try await execute(request: request, procedure: procedure)
+        request.timeoutInterval = timeoutInterval ?? Self.defaultRequestTimeout
+        return try await execute(request: request, procedure: procedure, isIdempotentOverride: true)
     }
 
-    func mutateRaw(_ procedure: String, input: JSONValue? = nil, meta: JSONValue? = nil) async throws -> JSONValue {
+    func mutateRaw(
+        _ procedure: String,
+        input: JSONValue? = nil,
+        meta: JSONValue? = nil,
+        idempotent: Bool = false,
+        timeoutInterval: TimeInterval? = nil
+    ) async throws -> JSONValue {
         let body = try SuperJSON.encodeBatchInput(input, meta: meta)
         let path = "/trpc/lambda/\(procedure)?batch=1"
 
@@ -65,17 +119,77 @@ final class TRPCClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = body
-        return try await execute(request: request, procedure: procedure)
+        request.timeoutInterval = timeoutInterval ?? Self.defaultRequestTimeout
+        return try await execute(request: request, procedure: procedure, isIdempotentOverride: idempotent)
     }
 
-    func query<T: Decodable>(_ procedure: String, input: JSONValue? = nil, as type: T.Type = T.self) async throws -> T {
-        let raw = try await queryRaw(procedure, input: input)
+    func query<T: Decodable>(
+        _ procedure: String,
+        input: JSONValue? = nil,
+        timeoutInterval: TimeInterval? = nil,
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let raw = try await queryRaw(procedure, input: input, timeoutInterval: timeoutInterval)
         return try decode(raw, as: type, procedure: procedure)
     }
 
-    func mutate<T: Decodable>(_ procedure: String, input: JSONValue? = nil, as type: T.Type = T.self) async throws -> T {
-        let raw = try await mutateRaw(procedure, input: input)
+    func mutate<T: Decodable>(
+        _ procedure: String,
+        input: JSONValue? = nil,
+        idempotent: Bool = false,
+        timeoutInterval: TimeInterval? = nil,
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let raw = try await mutateRaw(procedure, input: input, idempotent: idempotent, timeoutInterval: timeoutInterval)
         return try decode(raw, as: type, procedure: procedure)
+    }
+
+    /// Flushes idle pooled connections so subsequent requests open fresh TCP/TLS sockets.
+    func flushIdleConnections() async {
+        await Self.flushSession(urlSession)
+    }
+
+    static func flushSession(_ session: URLSession) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.flush {
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Sends a lightweight coalesced `HEAD /` probe when the connection has been idle past
+    /// `maxIdleSeconds` so stale HTTP/2 sockets are refreshed before sending non-idempotent POSTs.
+    @discardableResult
+    func ensureWarmConnection(maxIdleSeconds: TimeInterval = 6.5, timeout: TimeInterval = 4.5) async -> Bool {
+        if secondsSinceLastActivity < maxIdleSeconds {
+            return true
+        }
+        return await probeWarmConnection(timeout: timeout)
+    }
+
+    @discardableResult
+    func probeWarmConnection(timeout: TimeInterval = 4.5) async -> Bool {
+        await warmProbe.run { [self] in
+            do {
+                var request = try await makeAuthenticatedRequest(pathOrURL: "/", method: "HEAD")
+                request.timeoutInterval = timeout
+                let (_, response) = try await Self.performData(
+                    request,
+                    using: urlSession,
+                    isIdempotent: true,
+                    category: "keepalive",
+                    label: "HEAD /"
+                )
+                if response is HTTPURLResponse {
+                    activityClock.markNow()
+                    return true
+                }
+                return false
+            } catch {
+                await DiagnosticsLogger.shared.log("keepalive", "Warm probe failed: \(error.localizedDescription)")
+                return false
+            }
+        }
     }
 
     func makeAuthenticatedRequest(pathOrURL: String, method: String = "GET") async throws -> URLRequest {
@@ -160,31 +274,69 @@ final class TRPCClient: Sendable {
     }
 
     /// Returns true when the failure occurred before any HTTP request bytes were sent
-    /// (TCP connect or TLS handshake abort), making retry safe even for POST mutations.
+    /// (DNS, TCP connect, or TLS handshake abort), making retry safe even for POST mutations.
     static func isHandshakeError(_ error: Error) -> Bool {
         guard !(error is CancellationError) else { return false }
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
-        case .secureConnectionFailed, .cannotConnectToHost:
+        case .secureConnectionFailed, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
             return true
+        case .networkConnectionLost:
+            // CFNetwork occasionally reports a TLS handshake RST as -1005 wrapping an SSL abort.
+            let nsErr = urlError as NSError
+            if let domainCode = nsErr.userInfo["_kCFStreamErrorDomainKey"] as? Int, domainCode == 3 {
+                return true
+            }
+            if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSOSStatusErrorDomain,
+               [-9805, -9806, -9816, -9824, -9836].contains(underlying.code) {
+                return true
+            }
+            return false
         default:
             return false
         }
     }
 
-    /// Returns true when a transport failure is safe and worthwhile to retry.
-    /// Non-idempotent requests (POST/PUT/etc.) only retry pre-connect / TLS handshake failures
+    /// Returns true when a transport failure is safe and worthwhile to retry directly.
+    /// Non-idempotent requests (POST/PUT/etc.) only retry pre-send failures
     /// where the request body could not have been delivered, preventing double-submission.
     static func isRetryable(error: Error, isIdempotent: Bool) -> Bool {
         guard !(error is CancellationError) else { return false }
         if isHandshakeError(error) { return true }
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
-        case .networkConnectionLost, .timedOut, .cannotFindHost, .dnsLookupFailed:
+        case .networkConnectionLost, .timedOut, .cannotParseResponse:
             return isIdempotent
         default:
             return false
         }
+    }
+
+    /// Returns true when a failed non-idempotent call (e.g. `aiAgent.execAgent`) may have dropped
+    /// before reaching the server and should be verified against server state before retrying.
+    static func isAmbiguousTransportError(_ error: Error) -> Bool {
+        guard !(error is CancellationError) else { return false }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .networkConnectionLost, .timedOut, .secureConnectionFailed, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if let apiError = error as? APIError {
+            switch apiError {
+            case .httpError(let status, _):
+                return retryableHTTPStatusCodes.contains(status)
+            case .networkError(let msg):
+                return msg.contains("-1005") || msg.contains("-1001") || msg.contains("-1200")
+                    || msg.contains("-1004") || msg.contains("-1003") || msg.contains("-1006")
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     static func retryDelays(for error: Error, isIdempotent: Bool) -> [Double] {
@@ -258,6 +410,11 @@ final class TRPCClient: Sendable {
                 guard canRetry else {
                     throw mapNetworkError(error)
                 }
+                if let urlError = error as? URLError,
+                   (urlError.code == .networkConnectionLost || urlError.code == .timedOut
+                    || (isHandshake && currentAttempt % 2 == 1)) {
+                    await flushSession(urlSession)
+                }
                 let baseDelay = delays[currentAttempt]
                 let jitter = Double.random(in: 0...(baseDelay * 0.25))
                 let delayNs = UInt64((baseDelay + jitter) * 1_000_000_000)
@@ -272,33 +429,57 @@ final class TRPCClient: Sendable {
         }
     }
 
-    private func execute(request: URLRequest, procedure: String) async throws -> JSONValue {
+    private func execute(
+        request: URLRequest,
+        procedure: String,
+        isIdempotentOverride: Bool? = nil
+    ) async throws -> JSONValue {
         let method = (request.httpMethod ?? "GET").uppercased()
-        let isIdempotent = (method == "GET" || method == "HEAD" || method == "OPTIONS")
-        let (data, response) = try await Self.performData(
-            request,
-            using: urlSession,
-            isIdempotent: isIdempotent,
-            category: "tRPC",
-            label: procedure
-        )
+        let isIdempotent = isIdempotentOverride ?? (method == "GET" || method == "HEAD" || method == "OPTIONS")
+        var httpRetryAttempt = 0
 
-        await captureCookies(from: response)
+        while true {
+            let (data, response) = try await Self.performData(
+                request,
+                using: urlSession,
+                isIdempotent: isIdempotent,
+                category: "tRPC",
+                label: procedure
+            )
 
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.networkError("Unexpected non-HTTP response on \(procedure)")
-        }
+            await captureCookies(from: response)
 
-        do {
-            return try SuperJSON.decodeBatchResponse(data, statusCode: http.statusCode, procedure: procedure)
-        } catch let apiError as APIError {
-            if http.statusCode >= 400 {
+            guard let http = response as? HTTPURLResponse else {
+                throw APIError.networkError("Unexpected non-HTTP response on \(procedure)")
+            }
+            activityClock.markNow()
+
+            if isIdempotent,
+               Self.retryableHTTPStatusCodes.contains(http.statusCode),
+               httpRetryAttempt < Self.transientRetryDelaysSeconds.count {
+                let baseDelay = Self.transientRetryDelaysSeconds[httpRetryAttempt]
+                let jitter = Double.random(in: 0...(baseDelay * 0.25))
+                httpRetryAttempt += 1
                 await DiagnosticsLogger.shared.log(
                     "tRPC",
-                    "\(procedure) failed (HTTP \(http.statusCode)): \(apiError.localizedDescription)"
+                    "\(procedure) transient HTTP \(http.statusCode), retrying \(httpRetryAttempt)/\(Self.transientRetryDelaysSeconds.count)"
                 )
+                await flushIdleConnections()
+                try await Task.sleep(nanoseconds: UInt64((baseDelay + jitter) * 1_000_000_000))
+                continue
             }
-            throw apiError
+
+            do {
+                return try SuperJSON.decodeBatchResponse(data, statusCode: http.statusCode, procedure: procedure)
+            } catch let apiError as APIError {
+                if http.statusCode >= 400 {
+                    await DiagnosticsLogger.shared.log(
+                        "tRPC",
+                        "\(procedure) failed (HTTP \(http.statusCode)): \(apiError.localizedDescription)"
+                    )
+                }
+                throw apiError
+            }
         }
     }
 }

@@ -399,6 +399,7 @@ actor GatewayStreamClient {
     private var wsEverReady = false
     private var protocolVersion = 2
     private var triedV1Fallback = false
+    private var preReadyV2Failures = 0
     private var reconnectAttempts = 0
     private var authRetryAttempts = 0
     private var needsTokenRefresh = false
@@ -454,6 +455,7 @@ actor GatewayStreamClient {
         wsEverReady = false
         protocolVersion = 2
         triedV1Fallback = false
+        preReadyV2Failures = 0
         reconnectAttempts = 0
         authRetryAttempts = 0
         needsTokenRefresh = false
@@ -593,6 +595,7 @@ actor GatewayStreamClient {
                         readyInThisConn = true
                         wsReady = true
                         wsEverReady = true
+                        preReadyV2Failures = 0
                         reconnectAttempts = 0
                         authRetryAttempts = 0
                         startHeartbeat(for: task)
@@ -653,16 +656,21 @@ actor GatewayStreamClient {
         webSocketTask = nil
         guard !isStopped else { return }
 
-        // Try v1 once if v2 failed before becoming ready; revert to v2 on subsequent retries
-        if !needsTokenRefresh && connProtocol == 2 && !readyInThisConn && !wsEverReady && !triedV1Fallback {
-            triedV1Fallback = true
-            protocolVersion = 1
-            connectWebSocket()
-            return
+        // Try v1 once only after 2 consecutive pre-ready v2 failures so a single transient
+        // TLS handshake reset does not immediately downgrade `/v2/ws` to `/ws`.
+        if !needsTokenRefresh && connProtocol == 2 && !readyInThisConn && !wsEverReady {
+            preReadyV2Failures += 1
+            if !triedV1Fallback && preReadyV2Failures >= 2 {
+                triedV1Fallback = true
+                protocolVersion = 1
+                connectWebSocket()
+                return
+            }
         }
         if connProtocol == 1 && !readyInThisConn && !wsEverReady {
             protocolVersion = 2
             triedV1Fallback = false
+            preReadyV2Failures = 0
         }
 
         scheduleNextPoll(delayNs: Self.pollFastIntervalNs)
@@ -726,7 +734,15 @@ actor GatewayStreamClient {
         }
 
         let attempt = needsTokenRefresh ? authRetryAttempts : reconnectAttempts
-        let delaySec = min(8.0, 0.8 * pow(2.0, Double(attempt)))
+        let baseDelaySec: Double
+        if !needsTokenRefresh && !wsEverReady {
+            // Fast jittered retries before the stream first connects (recovers quickly from handshake resets)
+            let fastDelays: [Double] = [0.18, 0.30, 0.48, 0.72, 1.0, 1.35, 1.8, 2.4, 3.0]
+            baseDelaySec = attempt < fastDelays.count ? fastDelays[attempt] : (attempt < 12 ? 3.5 : 5.0)
+        } else {
+            baseDelaySec = min(8.0, 0.8 * pow(2.0, Double(attempt)))
+        }
+        let delaySec = baseDelaySec + Double.random(in: 0...(min(0.25, baseDelaySec * 0.25)))
         let delayNs = UInt64(delaySec * 1_000_000_000)
 
         if needsTokenRefresh {

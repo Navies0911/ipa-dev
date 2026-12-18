@@ -138,9 +138,11 @@ struct ModelItem: Codable, Hashable, Sendable, Identifiable {
         case "group/gpt-6.2-sol": return "GPT-6.2 Sol"
         case "group/gpt-6.3-astra": return "GPT-6.3 Astra"
         case "group/balanced-accurate": return "均衡精准"
+        case "group/fast-accurate": return "极速精准"
         case "group/fast-cheap": return "极速轻量"
         case "group/high-quality": return "旗舰高质"
         case "group/engineering": return "工程代码"
+        case "group/auto-smart": return "自动智能"
         default: return shortLabel
         }
     }

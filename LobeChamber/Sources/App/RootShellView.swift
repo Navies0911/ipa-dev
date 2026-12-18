@@ -23,7 +23,16 @@ struct RootShellView: View {
                     .zIndex(50)
             }
         }
-        .background(KeyboardDismissTapInstaller().allowsHitTesting(false))
+        .background(
+            KeyboardDismissTapInstaller {
+                if appState.isReasoningSliderPresented {
+                    withAnimation(OCMotion.popup) {
+                        appState.isReasoningSliderPresented = false
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+        )
         .animation(OCMotion.popup, value: appState.toast)
         .sheet(isPresented: $appState.isSearchPresented) {
             SearchSheetView(appState: appState)
@@ -127,6 +136,7 @@ struct RootShellView: View {
         }
         .onChange(of: appState.isLeftDrawerOpen || appState.isRightDrawerOpen) { _, open in
             if open {
+                appState.isReasoningSliderPresented = false
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
         }
@@ -214,12 +224,14 @@ struct RootShellView: View {
             .animation(OCMotion.layout, value: appState.isRightDrawerOpen)
             .simultaneousGesture(edgeSwipeGesture(screenWidth: width))
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(theme.bgCanvas.ignoresSafeArea())
     }
 
     private func edgeSwipeGesture(screenWidth: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 24, coordinateSpace: .local)
             .onChanged { value in
+                guard !appState.isSuppressingEdgeSwipe else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > abs(dy) * 1.4 else { return }
@@ -230,6 +242,10 @@ struct RootShellView: View {
                 }
             }
             .onEnded { value in
+                guard !appState.isSuppressingEdgeSwipe else {
+                    withAnimation(OCMotion.layout) { dragOffset = 0 }
+                    return
+                }
                 let startX = value.startLocation.x
                 let dx = value.translation.width
                 let dy = value.translation.height
@@ -309,7 +325,9 @@ func dismissGlobalKeyboard() {
 /// Installs a non-cancelling tap recognizer on the host window so tapping anywhere outside
 /// editable text fields or native controls dismisses the keyboard without blocking buttons or scrolling.
 struct KeyboardDismissTapInstaller: UIViewRepresentable {
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    var onTapOutside: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator(onTapOutside: onTapOutside) }
 
     func makeUIView(context: Context) -> AnchorView {
         let view = AnchorView()
@@ -322,6 +340,7 @@ struct KeyboardDismissTapInstaller: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.onTapOutside = onTapOutside
         context.coordinator.attach(to: uiView.window)
     }
 
@@ -338,8 +357,13 @@ struct KeyboardDismissTapInstaller: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTapOutside: (() -> Void)?
         private weak var attachedWindow: UIWindow?
         private var recognizer: UITapGestureRecognizer?
+
+        init(onTapOutside: (() -> Void)? = nil) {
+            self.onTapOutside = onTapOutside
+        }
 
         func attach(to window: UIWindow?) {
             guard attachedWindow !== window else { return }
@@ -365,11 +389,17 @@ struct KeyboardDismissTapInstaller: UIViewRepresentable {
 
         @objc private func handleTap() {
             attachedWindow?.endEditing(true)
+            onTapOutside?()
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let touchedView = touch.view else { return true }
+            let hostWindow = attachedWindow ?? touchedView.window
             if let attachedWindow, touchedView.window !== attachedWindow {
+                return false
+            }
+            let location = touch.location(in: hostWindow)
+            if KeyboardDismissExclusionRegistry.shared.contains(location, in: hostWindow) {
                 return false
             }
             var current: UIView? = touchedView

@@ -192,31 +192,30 @@ struct ModelPickerSheet: View {
             }
 
             if let active = appState.activeModel, active.isDirectFlagship {
+                let activeAccent = ModelAccent.resolve(modelId: active.id, theme: theme)
                 Section {
-                    Picker("思考等级", selection: Binding(
-                        get: { appState.activeReasoningEffort },
-                        set: { next in Task { await appState.setReasoningEffort(next) } }
-                    )) {
-                        ForEach(active.supportedReasoningEfforts) { level in
-                            Text(level.shortLabel).tag(level)
+                    ReasoningEffortSlider(
+                        levels: active.supportedReasoningEfforts,
+                        selection: appState.activeReasoningEffort,
+                        accent: activeAccent,
+                        compact: true,
+                        showHeader: true,
+                        showCloseButton: false,
+                        hapticsEnabled: appState.settings.hapticsEnabled,
+                        onCommit: { next in
+                            Task { await appState.setReasoningEffort(next) }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.vertical, 2)
+                    )
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
                 } header: {
                     HStack(spacing: 6) {
-                        Image(systemName: "brain")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(theme.accentPrimary)
+                        ModelAccentDot(accent: activeAccent, size: 7, glowing: true)
                         Text("推理思考等级 · \(active.friendlyLabel)")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                     }
                     .textCase(nil)
-                } footer: {
-                    Text(appState.activeReasoningEffort.desc)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.textMuted)
                 }
                 .listRowBackground(theme.bgElevated)
             }
@@ -230,8 +229,9 @@ struct ModelPickerSheet: View {
                         ForEach(section.models, id: \.self) { model in
                             let isSelected = appState.activeModel?.id == model.id
                                 && appState.activeModel?.providerId == model.providerId
-                            modelRow(model, isSelected: isSelected)
-                                .listRowBackground(isSelected ? theme.accentSoftBg : theme.bgElevated)
+                            let rowAccent = ModelAccent.resolve(modelId: model.id, theme: theme)
+                            modelRow(model, accent: rowAccent, isSelected: isSelected)
+                                .listRowBackground(isSelected ? rowAccent.softBackground(isDark: theme.isDark) : theme.bgElevated)
                                 .listRowSeparatorTint(theme.divider)
                         }
                     } header: {
@@ -265,12 +265,14 @@ struct ModelPickerSheet: View {
         }
     }
 
-    private func modelRow(_ model: ModelItem, isSelected: Bool) -> some View {
+    private func modelRow(_ model: ModelItem, accent: ModelAccent, isSelected: Bool) -> some View {
         Button {
             appState.selectModel(model)
             dismiss()
         } label: {
             HStack(spacing: 12) {
+                ModelAccentDot(accent: accent, size: 8, glowing: isSelected)
+                    .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(model.friendlyLabel)
                         .font(.system(size: 15, weight: isSelected ? .semibold : .medium))
@@ -310,7 +312,7 @@ struct ModelPickerSheet: View {
                 if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(theme.accentPrimary)
+                        .foregroundStyle(accent.primary)
                         .transition(.scale.combined(with: .opacity))
                 }
             }

@@ -330,7 +330,8 @@ final class LobeAPIClient: Sendable {
                 "agentId": .string(agentId),
                 "replaceWorkingDirDeviceIds": .array([]),
                 "value": .object(value),
-            ])
+            ]),
+            idempotent: true
         )
     }
 
@@ -415,12 +416,13 @@ final class LobeAPIClient: Sendable {
         guard !value.isEmpty else { return }
         _ = try await trpc.mutateRaw(
             "topic.updateTopic",
-            input: .object(["id": .string(id), "value": .object(value)])
+            input: .object(["id": .string(id), "value": .object(value)]),
+            idempotent: true
         )
     }
 
     func markTopicRead(id: String) async throws {
-        _ = try await trpc.mutateRaw("topic.markTopicRead", input: .object(["id": .string(id)]))
+        _ = try await trpc.mutateRaw("topic.markTopicRead", input: .object(["id": .string(id)]), idempotent: true)
     }
 
     func updateTopicModel(id: String, model: String, provider: String) async throws {
@@ -430,7 +432,8 @@ final class LobeAPIClient: Sendable {
                 "id": .string(id),
                 "model": .string(model),
                 "provider": .string(provider),
-            ])
+            ]),
+            idempotent: true
         )
     }
 
@@ -504,7 +507,7 @@ final class LobeAPIClient: Sendable {
             "agentId": .string(agentId),
         ]
         if let topicId, !topicId.isEmpty { payload["topicId"] = .string(topicId) }
-        _ = try await trpc.mutateRaw("message.update", input: .object(payload))
+        _ = try await trpc.mutateRaw("message.update", input: .object(payload), idempotent: true)
     }
 
     func updateMessageMetadata(
@@ -519,7 +522,7 @@ final class LobeAPIClient: Sendable {
             "agentId": .string(agentId),
         ]
         if let topicId, !topicId.isEmpty { payload["topicId"] = .string(topicId) }
-        _ = try await trpc.mutateRaw("message.updateMetadata", input: .object(payload))
+        _ = try await trpc.mutateRaw("message.updateMetadata", input: .object(payload), idempotent: true)
     }
 
     func removeMessage(id: String, agentId: String, topicId: String?) async throws {
@@ -581,11 +584,11 @@ final class LobeAPIClient: Sendable {
         v2Payload["streamFeatures"] = .array([.string("file_works"), .string("member_runtime_end")])
 
         do {
-            return try await trpc.mutate("aiAgent.execAgent", input: .object(v2Payload), as: ExecAgentResponse.self)
+            return try await trpc.mutate("aiAgent.execAgent", input: .object(v2Payload), timeoutInterval: 22, as: ExecAgentResponse.self)
         } catch let error as APIError where !error.isUnauthorized {
             let msg = error.localizedDescription
             if msg.contains("unrecognized_keys") || msg.contains("clientProtocol") || msg.contains("streamFeatures") {
-                return try await trpc.mutate("aiAgent.execAgent", input: .object(basePayload), as: ExecAgentResponse.self)
+                return try await trpc.mutate("aiAgent.execAgent", input: .object(basePayload), timeoutInterval: 22, as: ExecAgentResponse.self)
             }
             throw error
         }
@@ -596,13 +599,14 @@ final class LobeAPIClient: Sendable {
         if let operationId, !operationId.isEmpty { payload["operationId"] = .string(operationId) }
         if let topicId, !topicId.isEmpty { payload["topicId"] = .string(topicId) }
         guard !payload.isEmpty else { return }
-        _ = try await trpc.mutateRaw("aiAgent.interruptTask", input: .object(payload))
+        _ = try await trpc.mutateRaw("aiAgent.interruptTask", input: .object(payload), idempotent: true)
     }
 
     func getOperationStatus(operationId: String) async throws -> OperationStatusResponse? {
         let raw = try await trpc.queryRaw(
             "aiAgent.getOperationStatus",
-            input: .object(["operationId": .string(operationId)])
+            input: .object(["operationId": .string(operationId)]),
+            timeoutInterval: 10
         )
         if raw == .null { return nil }
         return try trpc.decode(raw, as: OperationStatusResponse.self, procedure: "aiAgent.getOperationStatus")
@@ -860,7 +864,7 @@ final class LobeAPIClient: Sendable {
         }
 
         do {
-            let raw = try await trpc.mutateRaw("aiChat.outputJSON", input: .object(payload))
+            let raw = try await trpc.mutateRaw("aiChat.outputJSON", input: .object(payload), idempotent: true, timeoutInterval: 25)
             let titleRaw = raw["data"]?["title"]?.stringValue ?? raw["title"]?.stringValue ?? ""
             let title = TopicNaming.cleanGeneratedTitle(titleRaw)
             if !title.isEmpty { return title }
@@ -967,14 +971,14 @@ final class LobeAPIClient: Sendable {
     // MARK: - Devices (built-in LobeHub 2.3.6 device.*)
 
     func listDevices() async throws -> [DeviceItem] {
-        let raw = try await trpc.queryRaw("device.listDevices")
+        let raw = try await trpc.queryRaw("device.listDevices", timeoutInterval: 10)
         let data = raw.unwrappedDataEnvelope()
         let arr = data.arrayValue ?? data["devices"]?.arrayValue ?? data["items"]?.arrayValue ?? []
         return arr.compactMap { try? trpc.decode($0, as: DeviceItem.self, procedure: "device.listDevices") }
     }
 
     func getRunningSummary() async throws -> [DeviceRunningSummary] {
-        let raw = try await trpc.queryRaw("device.getRunningSummary")
+        let raw = try await trpc.queryRaw("device.getRunningSummary", timeoutInterval: 10)
         let data = raw.unwrappedDataEnvelope()
         let arr = data.arrayValue ?? []
         return arr.compactMap {
