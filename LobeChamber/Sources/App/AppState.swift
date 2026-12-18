@@ -97,6 +97,7 @@ final class AppState {
     let trpc: TRPCClient
     let authService: AuthService
     let api: LobeAPIClient
+    let gatewayHub: GatewayConnectionHub
     let files: FileTransferService
     let database: LocalDatabase?
     let clock: StatusClock
@@ -180,6 +181,7 @@ final class AppState {
     var selectedModelOverrideByTopic: [String: ModelRef] = [:]
     @ObservationIgnored var confirmedTopicModels: [String: ModelRef] = [:]
     @ObservationIgnored var confirmedAgentModels: [String: ModelRef] = [:]
+    @ObservationIgnored var confirmedModelEfforts: [String: ReasoningEffort] = [:]
     @ObservationIgnored var protectedTopicModelUntil: [String: (ref: ModelRef, until: Date)] = [:]
     @ObservationIgnored var modelSyncTask: Task<Void, Never>?
     @ObservationIgnored var modelSyncVersion: Int = 0
@@ -230,6 +232,7 @@ final class AppState {
         self.trpc = client
         self.authService = AuthService(sessionStore: store, urlSession: client.urlSession)
         self.api = apiClient
+        self.gatewayHub = GatewayConnectionHub(api: apiClient, urlSession: client.wsSession)
         self.files = FileTransferService(api: apiClient, urlSession: client.urlSession)
         self.database = try? LocalDatabase.makeDefault()
         self.clock = StatusClock()
@@ -592,6 +595,8 @@ final class AppState {
         modelSyncVersion = 0
         confirmedTopicModels = [:]
         confirmedAgentModels = [:]
+        confirmedModelEfforts = [:]
+        await gatewayHub.disconnectAll()
         protectedTopicModelUntil = [:]
         selectedModelOverrideByTopic = [:]
         settledOperationIds = []
@@ -732,6 +737,7 @@ final class AppState {
         stopConnectionKeepalive()
         stopDevicePolling()
         stopAllLiveRuns()
+        await gatewayHub.disconnectAll()
         clock.pause()
         await authService.signOut()
         UserDefaults.standard.removeObject(forKey: Self.lastSignedInUserIdKey)
@@ -805,6 +811,9 @@ final class AppState {
         stopConnectionKeepalive()
         stopDevicePolling()
         stopAllLiveRuns()
+        confirmedModelEfforts = [:]
+        let hub = gatewayHub
+        Task { await hub.disconnectAll() }
         clock.pause()
         authPhase = .signedOut
         showToast("登录状态已过期，请重新登录", isError: true)
@@ -819,6 +828,10 @@ final class AppState {
             } else if case .signedIn = authPhase, !isUnauthorizedHalted {
                 startConnectionKeepalive()
                 startDevicePolling()
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.gatewayHub.nudge(gatewayUrl: self.serverConfig.agentGatewayUrl)
+                }
                 let activeClients = Array(streamClients.values)
                 if !activeClients.isEmpty {
                     Task {
@@ -847,6 +860,10 @@ final class AppState {
             foregroundRefreshTask = nil
             stopConnectionKeepalive()
             stopDevicePolling()
+            if phase == .background {
+                let hub = gatewayHub
+                Task { await hub.disconnectIfIdle() }
+            }
         }
     }
 
@@ -934,6 +951,12 @@ final class AppState {
             let cfg = try await api.getGlobalConfig()
             serverConfig = cfg
             isConnectionWarmed = true
+            if let gw = cfg.agentGatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.gatewayHub.prewarm(gatewayUrl: gw)
+                }
+            }
         } catch let err as APIError where err.isUnauthorized {
             handleUnauthorized(err)
         } catch {
@@ -1061,12 +1084,14 @@ final class AppState {
         var firstCoreError: String?
 
         // Warm a single HTTP/2 TLS socket before issuing parallel requests so they multiplex cleanly
+        var didLoadConfig = false
         if !isConnectionWarmed {
             let warmRes = await captureResult { try await client.getGlobalConfig() }
             switch warmRes {
             case .success(let cfg):
                 serverConfig = cfg
                 isConnectionWarmed = true
+                didLoadConfig = true
             case .failure(let err):
                 if isUnauthorized(err) {
                     handleUnauthorized(err)
@@ -1079,9 +1104,18 @@ final class AppState {
             let cfgRes = await captureResult { try await client.getGlobalConfig() }
             if case .success(let cfg) = cfgRes {
                 serverConfig = cfg
+                didLoadConfig = true
             } else if case .failure(let err) = cfgRes, isUnauthorized(err) {
                 handleUnauthorized(err)
                 return
+            }
+        }
+
+        if didLoadConfig, case .signedIn = authPhase, !isUnauthorizedHalted,
+           let gw = serverConfig.agentGatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.gatewayHub.prewarm(gatewayUrl: gw)
             }
         }
 
@@ -1131,6 +1165,13 @@ final class AppState {
         await refreshProjectsAndDirs()
         await refreshTopicsOnly(silent: silent)
         await refreshConnectors()
+        if case .signedIn = authPhase, !isUnauthorizedHalted,
+           let gw = serverConfig.agentGatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.gatewayHub.prewarm(gatewayUrl: gw)
+            }
+        }
 
         if models.isEmpty && agents.isEmpty, let coreErr = firstCoreError {
             lastSyncError = lastSyncError ?? coreErr
@@ -1449,6 +1490,11 @@ final class AppState {
                 if case .signedIn = self.authPhase, !self.isUnauthorizedHalted {
                     if self.trpc.secondsSinceLastActivity >= 7.0 {
                         _ = await self.trpc.probeWarmConnection(timeout: 5.0)
+                    }
+                    guard !Task.isCancelled, self.isSceneActive else { break }
+                    if case .signedIn = self.authPhase, !self.isUnauthorizedHalted,
+                       let gw = self.serverConfig.agentGatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
+                        await self.gatewayHub.prewarm(gatewayUrl: gw)
                     }
                 }
             }
@@ -1836,6 +1882,40 @@ final class AppState {
         }
         if updateModel, let mid = modelId, !mid.isEmpty {
             confirmedAgentModels[agentId] = ModelRef(model: mid, provider: providerId ?? "")
+        }
+
+        let resolvedProviderId: String = {
+            if let p = providerId?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { return p }
+            if let p = targetModel?.providerId, !p.isEmpty { return p }
+            if let p = ag?.provider, !p.isEmpty { return p }
+            return defaultProviderId
+        }()
+        if supportsEffort {
+            let mid: String = {
+                if let m = modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty { return m }
+                return targetModel?.id ?? ""
+            }()
+            if !mid.isEmpty && !resolvedProviderId.isEmpty {
+                if normalizedEff == .auto {
+                    try await api.updateAiModel(
+                        id: mid,
+                        providerId: resolvedProviderId,
+                        value: ["settings": .object(["extendParams": .array([])])]
+                    )
+                } else {
+                    try await api.updateAiModelReasoningConfig(
+                        id: mid,
+                        providerId: resolvedProviderId,
+                        value: ["gpt5_6ReasoningEffort": .string(normalizedEff.rawValue)]
+                    )
+                    try await api.updateAiModel(
+                        id: mid,
+                        providerId: resolvedProviderId,
+                        value: ["settings": .object(["extendParams": .array([.string("gpt5_6ReasoningEffort")])])]
+                    )
+                }
+                confirmedModelEfforts["\(resolvedProviderId)/\(mid)"] = normalizedEff
+            }
         }
     }
 

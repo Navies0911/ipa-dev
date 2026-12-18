@@ -261,6 +261,30 @@ final class LobeAPIClient: Sendable {
         return (models: models, defaultProviderId: defaultProviderId)
     }
 
+    func updateAiModel(id: String, providerId: String, value: [String: JSONValue]) async throws {
+        _ = try await trpc.mutateRaw(
+            "aiModel.updateAiModel",
+            input: .object([
+                "id": .string(id),
+                "providerId": .string(providerId),
+                "value": .object(value),
+            ]),
+            idempotent: true
+        )
+    }
+
+    func updateAiModelReasoningConfig(id: String, providerId: String, value: [String: JSONValue]) async throws {
+        _ = try await trpc.mutateRaw(
+            "aiModel.updateAiModelReasoningConfig",
+            input: .object([
+                "id": .string(id),
+                "providerId": .string(providerId),
+                "value": .object(value),
+            ]),
+            idempotent: true
+        )
+    }
+
     // MARK: - Agents
 
     func listAgents() async throws -> [AgentItem] {

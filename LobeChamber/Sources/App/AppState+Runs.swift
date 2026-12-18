@@ -639,19 +639,6 @@ extension AppState {
         let targetProjectId = overrideProjectId ?? (isNewTopic ? selectedProjectId : activeTopic?.projectId)
         let targetDirId = targetProjectId.flatMap { workingDirsByProject[$0]?.first?.id }
 
-        let hintIds = toolHints.compactMap { hint -> String? in
-            connectors.first(where: {
-                $0.identifier.lowercased().contains(hint.lowercased()) || $0.name.lowercased().contains(hint.lowercased())
-            })?.identifier
-        }
-        let resolvedTools = AutoToolRouter.resolveToolIds(
-            prompt: visiblePrompt,
-            hasFiles: !fileIds.isEmpty,
-            pinnedToolIds: hintIds,
-            connectors: connectors,
-            autoEnabled: true
-        )
-
         var optimisticLocalMessageId: String?
         if steer, let tid = topicId {
             // Appending steer message without destroying existing stream
@@ -695,21 +682,6 @@ extension AppState {
             scrollToBottomNonce &+= 1
         }
 
-        let request = ExecAgentRequest(
-            agentId: agentId,
-            prompt: prompt,
-            topicId: topicId,
-            title: placeholder,
-            projectId: targetProjectId,
-            projectWorkingDirectoryId: targetDirId,
-            deviceId: targetDeviceId,
-            requireDevice: requireDevice,
-            fileIds: fileIds,
-            selectedToolIds: resolvedTools,
-            parentMessageId: parentMessageId,
-            steer: steer
-        )
-
         let taskKey = currentKey
         let capturedOptimisticMsgId = optimisticLocalMessageId
         let knownTopicIdsBeforeSend: Set<String> = isNewTopic ? Set(topics.map(\.id)) : []
@@ -725,6 +697,16 @@ extension AppState {
                 // Ensure the HTTP/2 connection is warm before sending mutations after an idle pause.
                 _ = await self.trpc.ensureWarmConnection(maxIdleSeconds: 6.5, timeout: 5.0)
                 try Task.checkCancellation()
+
+                // Warm the persistent gateway WebSocket concurrently while syncing/executing.
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.ensureAgentGatewayURL()
+                    if case .signedIn = self.authPhase,
+                       let gw = self.serverConfig.agentGatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
+                        await self.gatewayHub.prewarm(gatewayUrl: gw)
+                    }
+                }
 
                 // Ensure any pending selectModel write finishes before validating server state.
                 await self.modelSyncTask?.value
@@ -759,18 +741,56 @@ extension AppState {
                         || curEnabled != desiredEnabled
                         || (desiredEnabled && curVal != runEffort.rawValue)
                     let needsAgentModelSync = isNewTopic || self.confirmedAgentModels[agentId] != desiredRef
+                    let modelProvider = runModel?.providerId ?? ""
+                    let effectiveProvider = !runProviderId.isEmpty
+                        ? runProviderId
+                        : (!modelProvider.isEmpty ? modelProvider : self.defaultProviderId)
+                    let needsModelEffortSync = runModelSupportsEffort
+                        && !effectiveProvider.isEmpty
+                        && self.confirmedModelEfforts["\(effectiveProvider)/\(runModelId)"] != runEffort
 
-                    if needsAgentModelSync || needsEffortSync {
+                    if needsAgentModelSync || needsEffortSync || needsModelEffortSync {
                         try await self.syncAgentModelAndEffort(
                             agentId: agentId,
                             modelId: runModelId,
-                            providerId: runProviderId,
+                            providerId: effectiveProvider,
                             effort: runEffort,
                             updateModel: needsAgentModelSync
                         )
                         try Task.checkCancellation()
                     }
                 }
+
+                if self.connectors.isEmpty {
+                    await self.refreshConnectors()
+                    try Task.checkCancellation()
+                }
+                let hintIds = toolHints.compactMap { hint -> String? in
+                    self.connectors.first(where: {
+                        $0.identifier.lowercased().contains(hint.lowercased()) || $0.name.lowercased().contains(hint.lowercased())
+                    })?.identifier
+                }
+                let resolvedTools = AutoToolRouter.resolveToolIds(
+                    prompt: visiblePrompt,
+                    hasFiles: !fileIds.isEmpty,
+                    pinnedToolIds: hintIds,
+                    connectors: self.connectors,
+                    autoEnabled: true
+                )
+                let request = ExecAgentRequest(
+                    agentId: agentId,
+                    prompt: prompt,
+                    topicId: topicId,
+                    title: placeholder,
+                    projectId: targetProjectId,
+                    projectWorkingDirectoryId: targetDirId,
+                    deviceId: targetDeviceId,
+                    requireDevice: requireDevice,
+                    fileIds: fileIds,
+                    selectedToolIds: resolvedTools,
+                    parentMessageId: parentMessageId,
+                    steer: steer
+                )
 
                 let sendStartedAt = Date()
                 let response = try await self.executeAgentWithRecovery(
@@ -1197,13 +1217,19 @@ extension AppState {
             Task { await oldClient.stop() }
         }
 
+        if let tok = initialToken, !tok.isEmpty {
+            let hub = gatewayHub
+            Task { await hub.updateToken(tok) }
+        }
+
         let client = GatewayStreamClient(
             gatewayUrl: serverConfig.agentGatewayUrl,
             operationId: operationId,
             topicId: topicId,
             initialToken: initialToken,
             api: api,
-            urlSession: trpc.wsSession
+            urlSession: trpc.wsSession,
+            hub: gatewayHub
         )
         streamClients[topicId] = client
 
@@ -1261,8 +1287,9 @@ extension AppState {
 
     private func scheduleStreamFlush(for topicId: String) {
         if streamFlushTasks[topicId] != nil { return }
+        let delayMs = (liveRuns[topicId]?.streamingText.count ?? 0) < 10_000 ? 32 : 60
         streamFlushTasks[topicId] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self else { return }
             self.flushStreamBuffers(for: topicId)
         }
@@ -1306,7 +1333,11 @@ extension AppState {
             } else {
                 pendingStreamText[topicId] = PendingStreamChunk(text: chunk, replace: false)
             }
-            scheduleStreamFlush(for: topicId)
+            if !chunk.isEmpty && (liveRuns[topicId]?.streamingText.isEmpty ?? true) {
+                flushStreamBuffers(for: topicId)
+            } else {
+                scheduleStreamFlush(for: topicId)
+            }
         case .reasoning(let chunk, let replace):
             if replace {
                 pendingStreamReasoning[topicId] = PendingStreamChunk(text: chunk, replace: true)
@@ -1316,7 +1347,11 @@ extension AppState {
             } else {
                 pendingStreamReasoning[topicId] = PendingStreamChunk(text: chunk, replace: false)
             }
-            scheduleStreamFlush(for: topicId)
+            if !chunk.isEmpty && (liveRuns[topicId]?.streamingReasoning.isEmpty ?? true) {
+                flushStreamBuffers(for: topicId)
+            } else {
+                scheduleStreamFlush(for: topicId)
+            }
         case .toolUpdate(let tool):
             flushStreamBuffers(for: topicId)
             if var run = liveRuns[topicId] {

@@ -164,8 +164,8 @@ struct ComposerView: View {
             appState.isSuppressingEdgeSwipe = false
             appState.isReasoningSliderPresented = false
             previewEffort = nil
-            if dictation.isRecording {
-                dictation.stop()
+            if dictation.isRecording || dictation.isTranscribing {
+                dictation.stop(cancelTranscription: true)
             }
         }
     }
@@ -359,7 +359,7 @@ struct ComposerView: View {
         let canSend = hasText || hasReadyAttachments
         let showSteerSend = isRunning && canSend && appState.activeTopicId != nil
         let showDismissKeyboard = isInputFocused || keyboardHeight > 1
-        let showDictation = !hasText || dictation.isRecording
+        let showDictation = !hasText || dictation.isRecording || dictation.isTranscribing
 
         return HStack(spacing: 6) {
             attachMenuButton
@@ -403,6 +403,7 @@ struct ComposerView: View {
         .padding(.bottom, 8)
         .padding(.top, 2)
         .animation(OCMotion.popup, value: hasText)
+        .animation(OCMotion.popup, value: showDictation)
         .animation(OCMotion.popup, value: showSteerSend)
         .animation(OCMotion.popup, value: showDismissKeyboard)
     }
@@ -528,21 +529,38 @@ struct ComposerView: View {
 
     private var dictationButton: some View {
         Button {
+            let trpc = appState.trpc
             Task {
-                await dictation.toggle(currentText: appState.composerText) { updated in
+                await dictation.toggle(
+                    currentText: appState.composerText,
+                    transcribeAudio: { [trpc] data, mime in
+                        try await trpc.transcribeAudio(data: data, mimeType: mime)
+                    }
+                ) { updated in
                     appState.composerText = updated
                 }
             }
         } label: {
-            Image(systemName: dictation.isRecording ? "waveform" : "mic")
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundStyle(dictation.isRecording ? theme.statusError : theme.textSecondary)
-                .frame(width: 34, height: 34)
-                .background(dictation.isRecording ? theme.statusErrorBg : Color.clear, in: Circle())
-                .ocPulse(dictation.isRecording)
+            Group {
+                if dictation.isTranscribing {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .tint(theme.textSecondary)
+                } else {
+                    Image(systemName: dictation.isRecording ? "waveform" : "mic")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(dictation.isRecording ? theme.statusError : theme.textSecondary)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(dictation.isRecording ? theme.statusErrorBg : Color.clear, in: Circle())
+            .ocPulse(dictation.isRecording)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(dictation.isRecording ? "停止语音输入" : "语音输入")
+        .disabled(dictation.isTranscribing)
+        .accessibilityLabel(
+            dictation.isTranscribing ? "正在自动识别语言…" : (dictation.isRecording ? "停止语音输入" : "语音输入")
+        )
     }
 
     private var secondaryStopButton: some View {
@@ -573,7 +591,7 @@ struct ComposerView: View {
             previewEffort = nil
             if showSteerSend {
                 dismissKeyboard()
-                if dictation.isRecording { dictation.stop() }
+                if dictation.isRecording || dictation.isTranscribing { dictation.stop(cancelTranscription: true) }
                 Task { await appState.sendCurrentComposer() }
             } else if isRunning {
                 let key = appState.activeLiveRun?.runKey ?? appState.activeTopicId ?? appState.activeDraftKey ?? ""
@@ -582,7 +600,7 @@ struct ComposerView: View {
                 }
             } else {
                 dismissKeyboard()
-                if dictation.isRecording { dictation.stop() }
+                if dictation.isRecording || dictation.isTranscribing { dictation.stop(cancelTranscription: true) }
                 Task { await appState.sendCurrentComposer() }
             }
         } label: {

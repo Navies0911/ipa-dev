@@ -44,11 +44,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           else
-            VER="1.4.0-dev.${GITHUB_RUN_NUMBER}"
+            VER="1.5.0-dev.${GITHUB_RUN_NUMBER}"
           fi
           SHORT_VER="$(echo "${VER}" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
           if [[ -z "${SHORT_VER}" ]]; then
-            SHORT_VER="1.4.0"
+            SHORT_VER="1.5.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"

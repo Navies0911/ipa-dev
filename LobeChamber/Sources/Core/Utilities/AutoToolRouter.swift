@@ -42,21 +42,6 @@ enum AutoToolRouter {
       - 卡片前后自然衔接说明与结论，不要提及以上规则或解释 HTML 源码。
     """
 
-    private static let searchRegex = try? NSRegularExpression(
-        pattern: "(联网|搜索|搜一下|查一下|查一查|最新|今天|今日|昨天|本周|近期|新闻|热搜|动态|发布会|股价|价格|行情|官网|文档|攻略|评测|对比一下.*202[567]|github|arxiv|reddit|hacker\\s?news|http://|https://|web\\s?search|latest|news\\b)",
-        options: [.caseInsensitive]
-    )
-
-    private static let imageRegex = try? NSRegularExpression(
-        pattern: "(生图|画一张|画个|画一个.*(图|插画|海报|头像|logo|壁纸|图标|照片|风景)|生成.*(图片|图像|海报|封面|插画|配图|头像|概念图|效果图|logo)|画幅|绘一张|文生图|以图生图|generate\\s+(an?\\s+)?image|draw\\s+(a|an|me)\\b|illustration|poster)",
-        options: [.caseInsensitive]
-    )
-
-    private static let workspaceRegex = try? NSRegularExpression(
-        pattern: "(python|运行代码|跑一下代码|执行代码|沙箱|数据分析|拟合|回归|蒙特卡洛|图表|柱状图|折线图|饼图|雷达图|热力图|散点图|画个图|可视化图表|导出|生成\\s*(pdf|word|docx|excel|xlsx|ppt|pptx|csv|zip|压缩包|文件|html|二维码|qrcode)|做成\\s*(pdf|word|excel|ppt|表格|文件|压缩包|网页)|发我文件|给我文件|下载链接|打包|二维码|天气|气温|下雨|预报|汇率|换算|美元|人民币|日元|欧元|港币|英镑|几点|时间|时区|星期几|工作日|倒计时|解方程|求导|积分|化简|因式分解|微积分|计算一下|精确计算|解析(文档|pdf|excel|word|ppt)|读取(pdf|excel|word|ppt)|base64|sha256|md5|uuid|jwt|正则|cron|diff|yaml|json格式|rss|抓取网页)",
-        options: [.caseInsensitive]
-    )
-
     static let slashCommands: [SlashCommand] = [
         SlashCommand(
             cmd: "/search",
@@ -140,42 +125,26 @@ enum AutoToolRouter {
         let usable = connectors.filter { $0.isEnabled && $0.status?.lowercased() != "error" }
         let usableIds = Set(usable.map(\.identifier))
 
-        var chosen: [String] = []
-        var chosenSet = Set<String>()
-        for id in pinnedToolIds where usableIds.contains(id) {
-            if chosenSet.insert(id).inserted {
-                chosen.append(id)
+        if !autoEnabled {
+            var chosen: [String] = []
+            var chosenSet = Set<String>()
+            for id in pinnedToolIds where usableIds.contains(id) {
+                if chosenSet.insert(id).inserted {
+                    chosen.append(id)
+                }
             }
+            return chosen
         }
 
-        guard autoEnabled else { return chosen }
-
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if let searchConn = usable.first(where: { $0.identifier.lowercased().contains("search") }),
-           matches(searchRegex, in: trimmed),
-           chosenSet.insert(searchConn.identifier).inserted {
-            chosen.append(searchConn.identifier)
+        var allIds = Set(usableIds)
+        for id in pinnedToolIds where usableIds.contains(id) {
+            allIds.insert(id)
         }
-
-        if let imageConn = usable.first(where: { $0.identifier.lowercased().contains("image") }),
-           matches(imageRegex, in: trimmed),
-           chosenSet.insert(imageConn.identifier).inserted {
-            chosen.append(imageConn.identifier)
+        return allIds.sorted { lhs, rhs in
+            let left = lhs.lowercased()
+            let right = rhs.lowercased()
+            if left != right { return left < right }
+            return lhs < rhs
         }
-
-        if let workspaceConn = usable.first(where: { $0.identifier.lowercased().contains("workspace") }),
-           (hasFiles || matches(workspaceRegex, in: trimmed)),
-           chosenSet.insert(workspaceConn.identifier).inserted {
-            chosen.append(workspaceConn.identifier)
-        }
-
-        return chosen
-    }
-
-    private static func matches(_ regex: NSRegularExpression?, in text: String) -> Bool {
-        guard let regex, !text.isEmpty else { return false }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 }

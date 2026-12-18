@@ -163,4 +163,75 @@ final class GatewayStreamParsingTests: XCTestCase {
         XCTAssertEqual(midStep.events, [.syncNeeded])
         XCTAssertNil(midStep.action)
     }
+
+    func testStreamingTimingConstants() {
+        XCTAssertEqual(GatewayStreamClient.heartbeatIntervalSeconds, 7.5, accuracy: 0.001)
+        XCTAssertLessThan(GatewayStreamClient.heartbeatIntervalSeconds, 10.0)
+        XCTAssertLessThanOrEqual(GatewayStreamClient.connectWatchdogSeconds, 3.0)
+        XCTAssertLessThanOrEqual(GatewayStreamClient.pingTimeoutSeconds, 4.0)
+    }
+
+    func testPreferredRecognitionLocales() {
+        let normalize: (Locale) -> String = {
+            $0.identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+        }
+        let supported: Set<String> = ["zh-CN", "en-US", "zh-TW", "zh-HK", "en-GB"]
+
+        let zhFirst = SpeechDictationController.preferredRecognitionLocales(
+            preferredLanguages: ["zh-Hans-CN", "en-US"],
+            supportedIdentifiers: supported
+        )
+        XCTAssertEqual(zhFirst.map(normalize), ["zh-cn", "en-us"])
+
+        let enFirst = SpeechDictationController.preferredRecognitionLocales(
+            preferredLanguages: ["en-US"],
+            supportedIdentifiers: supported
+        )
+        XCTAssertEqual(enFirst.map(normalize), ["en-us", "zh-cn"])
+
+        let underscoreSupported: Set<String> = ["zh_CN", "en_US"]
+        let normalized = SpeechDictationController.preferredRecognitionLocales(
+            preferredLanguages: ["zh_Hans_CN", "en_GB"],
+            supportedIdentifiers: underscoreSupported
+        )
+        XCTAssertEqual(normalized.map(normalize), ["zh-cn", "en-us"])
+
+        let hant = SpeechDictationController.preferredRecognitionLocales(
+            preferredLanguages: ["zh-Hant-HK", "zh-Hant-TW"],
+            supportedIdentifiers: supported
+        )
+        XCTAssertEqual(Array(hant.prefix(2)).map(normalize), ["zh-hk", "zh-tw"])
+        XCTAssertTrue(hant.map(normalize).contains("zh-cn"))
+        XCTAssertTrue(hant.map(normalize).contains("en-us"))
+    }
+
+    func testPickBestTranscription() {
+        let picked = SpeechDictationController.pickBestTranscription([
+            (localeId: "zh-CN", text: "   ", averageConfidence: 0.99),
+            (localeId: "en-US", text: "hello", averageConfidence: 0.62),
+            (localeId: "zh-CN", text: " 你好世界 ", averageConfidence: 0.91),
+        ])
+        XCTAssertEqual(picked?.localeId, "zh-CN")
+        XCTAssertEqual(picked?.text, "你好世界")
+
+        let tieLength = SpeechDictationController.pickBestTranscription([
+            (localeId: "en-US", text: "hi", averageConfidence: 0.8),
+            (localeId: "zh-CN", text: "hello world", averageConfidence: 0.8),
+        ])
+        XCTAssertEqual(tieLength?.localeId, "zh-CN")
+        XCTAssertEqual(tieLength?.text, "hello world")
+
+        let tieOrder = SpeechDictationController.pickBestTranscription([
+            (localeId: "zh-CN", text: "abc", averageConfidence: 0.7),
+            (localeId: "en-US", text: "xyz", averageConfidence: 0.7),
+        ])
+        XCTAssertEqual(tieOrder?.localeId, "zh-CN")
+        XCTAssertEqual(tieOrder?.text, "abc")
+
+        let empty = SpeechDictationController.pickBestTranscription([
+            (localeId: "zh-CN", text: "", averageConfidence: 0.9),
+            (localeId: "en-US", text: "\n  ", averageConfidence: 0.5),
+        ])
+        XCTAssertNil(empty)
+    }
 }

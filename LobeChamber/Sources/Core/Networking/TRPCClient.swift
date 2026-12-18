@@ -144,6 +144,49 @@ final class TRPCClient: Sendable {
         return try decode(raw, as: type, procedure: procedure)
     }
 
+    private struct TranscribeResponse: Decodable {
+        let text: String?
+        let language: String?
+    }
+
+    func transcribeAudio(data: Data, mimeType: String) async throws -> (text: String, language: String?) {
+        var request = try await makeAuthenticatedRequest(pathOrURL: "/api/studio/transcribe", method: "POST")
+        let normalizedMime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines)
+        request.setValue(normalizedMime.isEmpty ? "audio/m4a" : normalizedMime, forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = data
+        request.timeoutInterval = 25
+
+        let (responseData, response) = try await Self.performData(
+            request,
+            using: urlSession,
+            isIdempotent: true,
+            category: "stt",
+            label: "POST /api/studio/transcribe"
+        )
+        await captureCookies(from: response)
+
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Unexpected non-HTTP response on POST /api/studio/transcribe")
+        }
+        activityClock.markNow()
+
+        if http.statusCode == 401 {
+            throw APIError.unauthorized("Session expired")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.httpError(statusCode: http.statusCode, message: "Transcription failed")
+        }
+
+        let decoded: TranscribeResponse
+        do {
+            decoded = try JSONDecoder().decode(TranscribeResponse.self, from: responseData)
+        } catch {
+            throw APIError.decodingError("\(error.localizedDescription) (POST /api/studio/transcribe)")
+        }
+        return (decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", decoded.language)
+    }
+
     /// Flushes idle pooled connections so subsequent requests open fresh TCP/TLS sockets.
     func flushIdleConnections() async {
         await Self.flushSession(urlSession)

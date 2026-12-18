@@ -332,4 +332,56 @@ final class SuperJSONAndTRPCTests: XCTestCase {
         XCTAssertEqual(ReasoningEffortSlider.barCount(for: .none), 0)
         XCTAssertEqual(ReasoningEffortSlider.barCount(for: .max), 4)
     }
+
+    func testAutoToolRouterOpensAllUsableToolsDeterministically() {
+        let connectors = [
+            ConnectorItem(id: "c1", identifier: "web-search", name: "Web Search", status: "connected", isEnabled: true),
+            ConnectorItem(id: "c2", identifier: "Alpha-Tools", name: "Alpha Tools", status: nil, isEnabled: true),
+            ConnectorItem(id: "c3", identifier: "code-workspace", name: "Workspace", status: "ready", isEnabled: true),
+            ConnectorItem(id: "c4", identifier: "disabled-tool", name: "Disabled", status: "connected", isEnabled: false),
+            ConnectorItem(id: "c5", identifier: "error-tool", name: "Errored", status: "error", isEnabled: true),
+            ConnectorItem(id: "c6", identifier: "upper-error", name: "Upper Errored", status: "ERROR", isEnabled: true),
+            ConnectorItem(id: "c7", identifier: "web-search", name: "Web Search Dup", status: "connected", isEnabled: true),
+        ]
+
+        // Plain greeting with no files still exposes all enabled, non-error connectors sorted by lowercased identifier
+        let greetingResolved = AutoToolRouter.resolveToolIds(
+            prompt: "hello",
+            hasFiles: false,
+            pinnedToolIds: [],
+            connectors: connectors,
+            autoEnabled: true
+        )
+        XCTAssertEqual(greetingResolved, ["Alpha-Tools", "code-workspace", "web-search"])
+
+        // Pinned tool IDs merge without duplicates and keep deterministic order when autoEnabled is true
+        let pinnedAutoResolved = AutoToolRouter.resolveToolIds(
+            prompt: "hello",
+            hasFiles: false,
+            pinnedToolIds: ["web-search", "disabled-tool", "error-tool", "missing-tool"],
+            connectors: connectors,
+            autoEnabled: true
+        )
+        XCTAssertEqual(pinnedAutoResolved, ["Alpha-Tools", "code-workspace", "web-search"])
+
+        // Reordered connector input yields identical ordering to preserve prompt cache prefix
+        let reversedResolved = AutoToolRouter.resolveToolIds(
+            prompt: "anything else",
+            hasFiles: true,
+            pinnedToolIds: [],
+            connectors: Array(connectors.reversed()),
+            autoEnabled: true
+        )
+        XCTAssertEqual(reversedResolved, ["Alpha-Tools", "code-workspace", "web-search"])
+
+        // When autoEnabled is false, returns only pinned usable connectors deduplicated
+        let manualResolved = AutoToolRouter.resolveToolIds(
+            prompt: "search the web",
+            hasFiles: true,
+            pinnedToolIds: ["web-search", "disabled-tool", "error-tool", "web-search", "Alpha-Tools", "unknown"],
+            connectors: connectors,
+            autoEnabled: false
+        )
+        XCTAssertEqual(manualResolved, ["web-search", "Alpha-Tools"])
+    }
 }

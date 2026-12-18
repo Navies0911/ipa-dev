@@ -366,21 +366,817 @@ struct GatewayStreamParser: Sendable {
     }
 }
 
+private final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func tryClaim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+private func wsDecodeMessage(_ message: URLSessionWebSocketTask.Message) -> String? {
+    switch message {
+    case .string(let text):
+        return text
+    case .data(let data):
+        return String(data: data, encoding: .utf8)
+    @unknown default:
+        return nil
+    }
+}
+
+private func wsSendJSON(_ object: [String: Any], on task: URLSessionWebSocketTask) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+          let text = String(data: data, encoding: .utf8) else {
+        return
+    }
+    task.send(.string(text)) { _ in }
+}
+
+private func wsSendPingWithTimeout(
+    on task: URLSessionWebSocketTask,
+    timeoutNs: UInt64 = GatewayStreamClient.pingTimeoutNs
+) async -> Bool {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let once = OnceFlag()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            if once.tryClaim() {
+                continuation.resume(returning: false)
+            }
+        }
+        task.sendPing { error in
+            timeoutTask.cancel()
+            if once.tryClaim() {
+                continuation.resume(returning: error == nil)
+            }
+        }
+    }
+}
+
+private func wsSendJSONCheckedWithTimeout(
+    _ object: [String: Any],
+    on task: URLSessionWebSocketTask,
+    timeoutNs: UInt64 = GatewayStreamClient.pingTimeoutNs
+) async -> Bool {
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+          let text = String(data: data, encoding: .utf8) else {
+        return false
+    }
+    return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let once = OnceFlag()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            if once.tryClaim() {
+                continuation.resume(returning: false)
+            }
+        }
+        task.send(.string(text)) { error in
+            timeoutTask.cancel()
+            if once.tryClaim() {
+                continuation.resume(returning: error == nil)
+            }
+        }
+    }
+}
+
+actor GatewayConnectionHub {
+    private struct Subscriber {
+        let id: UUID
+        let operationId: String
+        var lastEventId: String?
+        let onFrame: @Sendable (String) -> Void
+        let onState: @Sendable (Bool, Date) -> Void
+        let onUnauthorized: @Sendable () -> Void
+    }
+
+    private struct HedgeCandidate {
+        let id: Int
+        let task: URLSessionWebSocketTask
+        let receiveTask: Task<Void, Never>
+        let watchdogTask: Task<Void, Never>
+    }
+
+    private struct FrameMetadata {
+        let type: String
+        let operationId: String?
+        let eventId: String?
+        let code: String?
+
+        var isAuthFailure: Bool {
+            if type == "auth_failed" || type == "auth_expired" {
+                return true
+            }
+            if type == "error", let code {
+                return code == "UNAUTHORIZED" || code == "AUTH_FAILED" || code == "TOKEN_EXPIRED"
+            }
+            return false
+        }
+    }
+
+    private static let hedgeDelaysNs: [UInt64] = [0, 180_000_000, 420_000_000]
+    private static let fastRetryDelaysSeconds: [Double] = [0.18, 0.30, 0.48, 0.72, 1.0, 1.35, 1.8, 2.4, 3.0]
+    private static let maxAuthRetries = 3
+    private static let requestTimeoutSeconds: TimeInterval = 8
+
+    private let api: LobeAPIClient
+    private let urlSession: URLSession
+    private let clientId: String
+
+    private var gatewayUrl: String?
+    private var token: String?
+    private var activeTask: URLSessionWebSocketTask?
+    private var isReady = false
+    private var isConnecting = false
+    private var isHedging = false
+    private var keepWarm = false
+    private var lastActivityAt = Date()
+    private var lastConnectAttemptAt = Date.distantPast
+
+    private var subscribers: [String: Subscriber] = [:]
+
+    private var connectionGeneration: UInt64 = 0
+    private var tokenFetchTask: Task<Void, Never>?
+    private var hedgeSchedulerTask: Task<Void, Never>?
+    private var hedgeCandidates: [Int: HedgeCandidate] = [:]
+    private var hedgeFinishedCount = 0
+    private var hedgeTotalCount = 0
+    private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var quickPingTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+
+    private var reconnectAttempts = 0
+    private var authRetryAttempts = 0
+    private var needsTokenRefresh = false
+    private var isUnauthorized = false
+
+    init(api: LobeAPIClient, urlSession: URLSession) {
+        self.api = api
+        self.urlSession = urlSession
+        self.clientId = "ios-hub-\(UUID().uuidString.lowercased().prefix(12))"
+    }
+
+    func prewarm(gatewayUrl: String?, token: String? = nil) {
+        updateGatewayAndToken(gatewayUrl: gatewayUrl, token: token)
+        guard !isUnauthorized else { return }
+        guard GatewayStreamClient.deriveWebSocketBaseURL(from: self.gatewayUrl) != nil else { return }
+        keepWarm = true
+
+        if isReady, let task = activeTask {
+            if Date().timeIntervalSince(lastActivityAt) >= 6.5 {
+                sendQuickPing(on: task, generation: connectionGeneration)
+            }
+            return
+        }
+
+        if !isConnecting && !isHedging {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            startConnectIfNeeded()
+        }
+    }
+
+    func nudge(gatewayUrl: String?, token: String? = nil) {
+        updateGatewayAndToken(gatewayUrl: gatewayUrl, token: token)
+        guard !isUnauthorized else { return }
+        guard GatewayStreamClient.deriveWebSocketBaseURL(from: self.gatewayUrl) != nil else { return }
+        keepWarm = true
+        reconnectAttempts = 0
+
+        if isReady, let task = activeTask, Date().timeIntervalSince(lastActivityAt) <= 10.0 {
+            sendQuickPing(on: task, generation: connectionGeneration)
+            return
+        }
+
+        // Avoid tearing down a hedged wave that just started (e.g. when foregrounding nudges hub + clients together).
+        if (isConnecting || isHedging), Date().timeIntervalSince(lastConnectAttemptAt) < 0.8 {
+            return
+        }
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        tearDownTransport(notifySubscribers: isReady)
+        startConnectIfNeeded()
+    }
+
+    func updateToken(_ token: String?) {
+        if let raw = token?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let changed = (self.token != raw)
+            self.token = raw
+            self.needsTokenRefresh = false
+            self.isUnauthorized = false
+            if changed {
+                self.authRetryAttempts = 0
+            }
+            if tokenFetchTask != nil {
+                tokenFetchTask?.cancel()
+                tokenFetchTask = nil
+                isConnecting = false
+                if keepWarm || !subscribers.isEmpty {
+                    startConnectIfNeeded()
+                }
+            } else if !isReady && !isConnecting && !isHedging && (keepWarm || !subscribers.isEmpty) {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                startConnectIfNeeded()
+            }
+        } else {
+            self.token = nil
+        }
+    }
+
+    func disconnectIfIdle() {
+        keepWarm = false
+        guard subscribers.isEmpty else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        tearDownTransport(notifySubscribers: false)
+    }
+
+    func disconnectAll() {
+        keepWarm = false
+        subscribers.removeAll()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempts = 0
+        authRetryAttempts = 0
+        needsTokenRefresh = false
+        isUnauthorized = false
+        token = nil
+        tearDownTransport(notifySubscribers: false)
+    }
+
+    func register(
+        operationId: String,
+        lastEventId: String?,
+        gatewayUrl: String?,
+        token: String?,
+        onFrame: @escaping @Sendable (String) -> Void,
+        onState: @escaping @Sendable (Bool, Date) -> Void,
+        onUnauthorized: @escaping @Sendable () -> Void
+    ) -> UUID {
+        let subId = UUID()
+        subscribers[operationId] = Subscriber(
+            id: subId,
+            operationId: operationId,
+            lastEventId: lastEventId,
+            onFrame: onFrame,
+            onState: onState,
+            onUnauthorized: onUnauthorized
+        )
+        updateGatewayAndToken(gatewayUrl: gatewayUrl, token: token)
+        isUnauthorized = false
+        keepWarm = true
+
+        if isReady, let task = activeTask {
+            onState(true, lastActivityAt)
+            sendSubscribe(operationId: operationId, lastEventId: lastEventId, on: task)
+        } else if !isConnecting && !isHedging,
+                  GatewayStreamClient.deriveWebSocketBaseURL(from: self.gatewayUrl) != nil {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            startConnectIfNeeded()
+        }
+        return subId
+    }
+
+    func unregister(operationId: String, id: UUID) {
+        guard let existing = subscribers[operationId], existing.id == id else { return }
+        subscribers.removeValue(forKey: operationId)
+        if isReady, let task = activeTask {
+            wsSendJSON(["type": "unsubscribe", "operationId": operationId], on: task)
+        }
+        if subscribers.isEmpty && !keepWarm {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            tearDownTransport(notifySubscribers: false)
+        }
+    }
+
+    private func updateGatewayAndToken(gatewayUrl: String?, token: String?) {
+        if let rawGw = gatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rawGw.isEmpty {
+            if self.gatewayUrl != rawGw {
+                self.gatewayUrl = rawGw
+                if activeTask != nil || isConnecting || isHedging {
+                    reconnectTask?.cancel()
+                    reconnectTask = nil
+                    tearDownTransport(notifySubscribers: true)
+                }
+            }
+        }
+        if let rawTok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTok.isEmpty {
+            let changed = (self.token != rawTok)
+            self.token = rawTok
+            self.needsTokenRefresh = false
+            self.isUnauthorized = false
+            if changed {
+                self.authRetryAttempts = 0
+            }
+            if tokenFetchTask != nil {
+                tokenFetchTask?.cancel()
+                tokenFetchTask = nil
+                isConnecting = false
+            }
+        }
+    }
+
+    private func buildV2WebSocketURL(base: String, token: String) -> URL? {
+        let encodedToken = TRPCClient.percentEncodeQueryValue(token)
+        let encodedClient = TRPCClient.percentEncodeQueryValue(clientId)
+        return URL(string: "\(base)/v2/ws?token=\(encodedToken)&clientId=\(encodedClient)")
+    }
+
+    private func sendSubscribe(operationId: String, lastEventId: String?, on task: URLSessionWebSocketTask) {
+        var payload: [String: Any] = [
+            "type": "subscribe",
+            "operationId": operationId,
+        ]
+        if let lastEventId, !lastEventId.isEmpty {
+            payload["lastEventId"] = lastEventId
+        }
+        wsSendJSON(payload, on: task)
+    }
+
+    private func startConnectIfNeeded() {
+        guard !isReady, !isConnecting, !isHedging, !isUnauthorized else { return }
+        guard keepWarm || !subscribers.isEmpty else { return }
+        guard let wsBase = GatewayStreamClient.deriveWebSocketBaseURL(from: gatewayUrl) else { return }
+
+        if needsTokenRefresh || (token?.isEmpty ?? true) {
+            isConnecting = true
+            lastConnectAttemptAt = Date()
+            connectionGeneration &+= 1
+            let gen = connectionGeneration
+            tokenFetchTask?.cancel()
+            tokenFetchTask = Task { [weak self] in
+                await self?.fetchTokenAndLaunchHedge(generation: gen)
+            }
+            return
+        }
+
+        guard let currentToken = token, !currentToken.isEmpty else { return }
+        launchHedgeWave(wsBase: wsBase, token: currentToken)
+    }
+
+    private func fetchTokenAndLaunchHedge(generation: UInt64) async {
+        defer {
+            if connectionGeneration == generation {
+                tokenFetchTask = nil
+            }
+        }
+        do {
+            let fresh = try await api.issueGatewayToken(topicId: nil)
+            guard !Task.isCancelled, connectionGeneration == generation else { return }
+            isConnecting = false
+            guard let fresh, !fresh.isEmpty else {
+                if token?.isEmpty ?? true {
+                    needsTokenRefresh = true
+                }
+                scheduleReconnect(flushFirst: false)
+                return
+            }
+            token = fresh
+            needsTokenRefresh = false
+            guard keepWarm || !subscribers.isEmpty,
+                  let wsBase = GatewayStreamClient.deriveWebSocketBaseURL(from: gatewayUrl) else {
+                return
+            }
+            launchHedgeWave(wsBase: wsBase, token: fresh)
+        } catch let error as APIError where error.isUnauthorized {
+            guard !Task.isCancelled, connectionGeneration == generation else { return }
+            isConnecting = false
+            handleTerminalUnauthorized()
+        } catch {
+            guard !Task.isCancelled, connectionGeneration == generation else { return }
+            isConnecting = false
+            if token?.isEmpty ?? true {
+                needsTokenRefresh = true
+            }
+            scheduleReconnect(flushFirst: false)
+        }
+    }
+
+    private func launchHedgeWave(wsBase: String, token: String) {
+        guard let wsURL = buildV2WebSocketURL(base: wsBase, token: token) else { return }
+
+        cancelHedgeWave()
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
+
+        isConnecting = true
+        isHedging = true
+        lastConnectAttemptAt = Date()
+        hedgeFinishedCount = 0
+        hedgeTotalCount = Self.hedgeDelaysNs.count
+
+        startHedgeCandidate(id: 0, url: wsURL, generation: gen)
+
+        hedgeSchedulerTask = Task { [weak self] in
+            var elapsedNs: UInt64 = 0
+            for index in 1..<Self.hedgeDelaysNs.count {
+                let targetNs = Self.hedgeDelaysNs[index]
+                let deltaNs = targetNs > elapsedNs ? (targetNs - elapsedNs) : 0
+                elapsedNs = targetNs
+                if deltaNs > 0 {
+                    try? await Task.sleep(nanoseconds: deltaNs)
+                }
+                guard !Task.isCancelled else { return }
+                await self?.spawnHedgeCandidateIfActive(id: index, url: wsURL, generation: gen)
+            }
+        }
+    }
+
+    private func spawnHedgeCandidateIfActive(id: Int, url: URL, generation: UInt64) {
+        guard connectionGeneration == generation, isHedging, !isReady, (keepWarm || !subscribers.isEmpty) else {
+            return
+        }
+        startHedgeCandidate(id: id, url: url, generation: generation)
+    }
+
+    private func startHedgeCandidate(id: Int, url: URL, generation: UInt64) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = Self.requestTimeoutSeconds
+        request.assumesHTTP3Capable = false
+        let task = urlSession.webSocketTask(with: request)
+        task.maximumMessageSize = GatewayStreamClient.maxMessageBytes
+
+        let candidateReceive: Task<Void, Never> = Task { [weak self] in
+            guard let self else { return }
+            await self.runHedgeCandidateLoop(id: id, task: task, generation: generation)
+        }
+        let candidateWatchdog: Task<Void, Never> = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: GatewayStreamClient.connectWatchdogNs)
+            guard !Task.isCancelled, let self else { return }
+            await self.handleHedgeCandidateFailed(id: id, generation: generation)
+        }
+
+        hedgeCandidates[id] = HedgeCandidate(
+            id: id,
+            task: task,
+            receiveTask: candidateReceive,
+            watchdogTask: candidateWatchdog
+        )
+        task.resume()
+    }
+
+    private func runHedgeCandidateLoop(id: Int, task: URLSessionWebSocketTask, generation: UInt64) async {
+        while !Task.isCancelled && connectionGeneration == generation && isHedging && hedgeCandidates[id] != nil {
+            do {
+                let message = try await task.receive()
+                guard !Task.isCancelled, connectionGeneration == generation else {
+                    task.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+                guard let text = wsDecodeMessage(message), !text.isEmpty else {
+                    continue
+                }
+                let meta = Self.inspectFrameMetadata(text)
+                if meta.type == "ready" {
+                    if promoteHedgeWinner(id: id, generation: generation) {
+                        await runActiveReceiveLoop(task: task, generation: generation)
+                    } else {
+                        task.cancel(with: .goingAway, reason: nil)
+                    }
+                    return
+                }
+                if meta.isAuthFailure {
+                    handleHedgeAuthFailure(id: id, generation: generation)
+                    return
+                }
+            } catch {
+                if connectionGeneration == generation {
+                    handleHedgeCandidateFailed(id: id, generation: generation)
+                }
+                return
+            }
+        }
+    }
+
+    private func promoteHedgeWinner(id: Int, generation: UInt64) -> Bool {
+        guard connectionGeneration == generation, isHedging,
+              let winner = hedgeCandidates.removeValue(forKey: id) else {
+            return false
+        }
+
+        winner.watchdogTask.cancel()
+        hedgeSchedulerTask?.cancel()
+        hedgeSchedulerTask = nil
+        for (_, loser) in hedgeCandidates {
+            loser.watchdogTask.cancel()
+            loser.receiveTask.cancel()
+            loser.task.cancel(with: .goingAway, reason: nil)
+        }
+        hedgeCandidates.removeAll()
+
+        isHedging = false
+        isConnecting = false
+        isReady = true
+        activeTask = winner.task
+        receiveTask = winner.receiveTask
+        reconnectAttempts = 0
+        authRetryAttempts = 0
+        needsTokenRefresh = false
+        let now = Date()
+        lastActivityAt = now
+
+        startHeartbeat(for: winner.task, generation: generation)
+        for sub in subscribers.values {
+            sub.onState(true, now)
+            sendSubscribe(operationId: sub.operationId, lastEventId: sub.lastEventId, on: winner.task)
+        }
+        return true
+    }
+
+    private func handleHedgeAuthFailure(id: Int, generation: UInt64) {
+        guard connectionGeneration == generation, isHedging, hedgeCandidates[id] != nil else { return }
+        handleAuthFailure()
+    }
+
+    private func handleHedgeCandidateFailed(id: Int, generation: UInt64) {
+        guard connectionGeneration == generation, isHedging,
+              let candidate = hedgeCandidates.removeValue(forKey: id) else {
+            return
+        }
+        candidate.watchdogTask.cancel()
+        candidate.receiveTask.cancel()
+        candidate.task.cancel(with: .goingAway, reason: nil)
+        hedgeFinishedCount += 1
+
+        if hedgeFinishedCount >= hedgeTotalCount {
+            hedgeSchedulerTask?.cancel()
+            hedgeSchedulerTask = nil
+            isHedging = false
+            isConnecting = false
+            if !isUnauthorized && (keepWarm || !subscribers.isEmpty) {
+                scheduleReconnect(flushFirst: true)
+            }
+        }
+    }
+
+    private func cancelHedgeWave() {
+        hedgeSchedulerTask?.cancel()
+        hedgeSchedulerTask = nil
+        for (_, candidate) in hedgeCandidates {
+            candidate.watchdogTask.cancel()
+            candidate.receiveTask.cancel()
+            candidate.task.cancel(with: .goingAway, reason: nil)
+        }
+        hedgeCandidates.removeAll()
+        hedgeFinishedCount = 0
+        hedgeTotalCount = 0
+    }
+
+    private func runActiveReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
+        while !Task.isCancelled && connectionGeneration == generation && activeTask === task {
+            do {
+                let message = try await task.receive()
+                guard !Task.isCancelled, connectionGeneration == generation, activeTask === task else {
+                    break
+                }
+                lastActivityAt = Date()
+                guard let text = wsDecodeMessage(message), !text.isEmpty else {
+                    continue
+                }
+                let meta = Self.inspectFrameMetadata(text)
+                if meta.isAuthFailure {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    handleActiveAuthFailure(generation: generation)
+                    return
+                }
+                if let opId = meta.operationId, !opId.isEmpty, var sub = subscribers[opId] {
+                    if meta.type == "agent_event", let eid = meta.eventId, !eid.isEmpty {
+                        sub.lastEventId = eid
+                        subscribers[opId] = sub
+                    }
+                    sub.onFrame(text)
+                }
+            } catch {
+                if connectionGeneration == generation && activeTask === task {
+                    handleActiveDisconnect(generation: generation, flushFirst: true)
+                }
+                return
+            }
+        }
+    }
+
+    private func startHeartbeat(for task: URLSessionWebSocketTask, generation: UInt64) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: GatewayStreamClient.heartbeatIntervalNs)
+                guard !Task.isCancelled, let self else { break }
+                let ok = await self.probeSocketHealth(task: task, generation: generation, sendHeartbeatJSON: true)
+                if !ok { break }
+            }
+        }
+    }
+
+    private func sendQuickPing(on task: URLSessionWebSocketTask, generation: UInt64) {
+        guard quickPingTask == nil else { return }
+        quickPingTask = Task { [weak self] in
+            await self?.runQuickPing(task: task, generation: generation)
+        }
+    }
+
+    private func runQuickPing(task: URLSessionWebSocketTask, generation: UInt64) async {
+        defer {
+            if connectionGeneration == generation {
+                quickPingTask = nil
+            }
+        }
+        _ = await probeSocketHealth(task: task, generation: generation, sendHeartbeatJSON: false)
+    }
+
+    private func probeSocketHealth(
+        task: URLSessionWebSocketTask,
+        generation: UInt64,
+        sendHeartbeatJSON: Bool
+    ) async -> Bool {
+        guard !Task.isCancelled, connectionGeneration == generation, isReady, activeTask === task else {
+            return false
+        }
+        let pingOk = await wsSendPingWithTimeout(on: task, timeoutNs: GatewayStreamClient.pingTimeoutNs)
+        guard !Task.isCancelled, connectionGeneration == generation, isReady, activeTask === task else {
+            return false
+        }
+        if !pingOk {
+            handleActiveDisconnect(generation: generation, flushFirst: true)
+            return false
+        }
+        lastActivityAt = Date()
+        if sendHeartbeatJSON {
+            let jsonOk = await wsSendJSONCheckedWithTimeout(
+                ["type": "heartbeat"],
+                on: task,
+                timeoutNs: GatewayStreamClient.pingTimeoutNs
+            )
+            guard !Task.isCancelled, connectionGeneration == generation, isReady, activeTask === task else {
+                return false
+            }
+            if !jsonOk {
+                handleActiveDisconnect(generation: generation, flushFirst: true)
+                return false
+            }
+        }
+        return true
+    }
+
+    private func handleActiveAuthFailure(generation: UInt64) {
+        guard connectionGeneration == generation else { return }
+        handleAuthFailure()
+    }
+
+    private func handleAuthFailure() {
+        tearDownTransport(notifySubscribers: true)
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        if authRetryAttempts >= Self.maxAuthRetries {
+            handleTerminalUnauthorized()
+            return
+        }
+        authRetryAttempts += 1
+        needsTokenRefresh = true
+        token = nil
+        if keepWarm || !subscribers.isEmpty {
+            startConnectIfNeeded()
+        }
+    }
+
+    private func handleTerminalUnauthorized() {
+        isUnauthorized = true
+        keepWarm = false
+        needsTokenRefresh = false
+        token = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        let callbacks = subscribers.values.map(\.onUnauthorized)
+        tearDownTransport(notifySubscribers: false)
+        for callback in callbacks {
+            callback()
+        }
+    }
+
+    private func handleActiveDisconnect(generation: UInt64, flushFirst: Bool) {
+        guard connectionGeneration == generation else { return }
+        tearDownTransport(notifySubscribers: true)
+        if !isUnauthorized && (keepWarm || !subscribers.isEmpty) {
+            scheduleReconnect(flushFirst: flushFirst)
+        }
+    }
+
+    private func tearDownTransport(notifySubscribers: Bool) {
+        let wasReady = isReady
+        connectionGeneration &+= 1
+        isReady = false
+        isConnecting = false
+        isHedging = false
+
+        tokenFetchTask?.cancel()
+        tokenFetchTask = nil
+        cancelHedgeWave()
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        quickPingTask?.cancel()
+        quickPingTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+
+        if let task = activeTask {
+            task.cancel(with: .goingAway, reason: nil)
+            activeTask = nil
+        }
+
+        if notifySubscribers && wasReady {
+            let now = Date()
+            for sub in subscribers.values {
+                sub.onState(false, now)
+            }
+        }
+    }
+
+    private func scheduleReconnect(flushFirst: Bool) {
+        guard !isReady, !isConnecting, !isHedging, !isUnauthorized else { return }
+        guard keepWarm || !subscribers.isEmpty else { return }
+        guard reconnectTask == nil else { return }
+
+        let attempt = reconnectAttempts
+        let baseDelaySec: Double
+        if attempt < Self.fastRetryDelaysSeconds.count {
+            baseDelaySec = Self.fastRetryDelaysSeconds[attempt]
+        } else {
+            baseDelaySec = min(5.0, attempt < 12 ? 3.5 : 5.0)
+        }
+        let jitter = Double.random(in: 0...(min(0.25, baseDelaySec * 0.25)))
+        let delaySec = min(5.0, baseDelaySec + jitter)
+        let delayNs = UInt64(delaySec * 1_000_000_000)
+        reconnectAttempts = min(reconnectAttempts + 1, 100)
+
+        let gen = connectionGeneration
+        let session = urlSession
+        reconnectTask = Task { [weak self] in
+            if flushFirst {
+                await TRPCClient.flushSession(session)
+            }
+            guard !Task.isCancelled else { return }
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            await self?.performScheduledReconnect(generation: gen)
+        }
+    }
+
+    private func performScheduledReconnect(generation: UInt64) {
+        guard connectionGeneration == generation else { return }
+        reconnectTask = nil
+        startConnectIfNeeded()
+    }
+
+    private static func inspectFrameMetadata(_ text: String) -> FrameMetadata {
+        guard let data = text.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return FrameMetadata(type: "", operationId: nil, eventId: nil, code: nil)
+        }
+        let type = dict["type"] as? String ?? ""
+        let operationId = dict["operationId"] as? String
+        let eventId = (dict["id"] as? String) ?? (dict["eventId"] as? String)
+        let code = dict["code"] as? String
+        return FrameMetadata(type: type, operationId: operationId, eventId: eventId, code: code)
+    }
+}
+
 actor GatewayStreamClient {
-    private static let maxMessageBytes = 4 * 1024 * 1024
+    static let heartbeatIntervalSeconds: Double = 7.5
+    static let connectWatchdogSeconds: Double = 2.8
+    static let pingTimeoutSeconds: Double = 3.5
+
+    fileprivate static let maxMessageBytes = 4 * 1024 * 1024
     private static let maxReconnectAttempts = 24
     private static let maxAuthRetries = 3
-    private static let heartbeatIntervalNs: UInt64 = 18_000_000_000
-    private static let pollFastIntervalNs: UInt64 = 2_000_000_000
+    fileprivate static let heartbeatIntervalNs: UInt64 = 7_500_000_000
+    fileprivate static let connectWatchdogNs: UInt64 = 2_800_000_000
+    fileprivate static let pingTimeoutNs: UInt64 = 3_500_000_000
+    private static let pollFastIntervalNs: UInt64 = 1_500_000_000
     private static let pollStaleWsIntervalNs: UInt64 = 2_000_000_000
     private static let pollHealthyIntervalNs: UInt64 = 3_500_000_000
     private static let pollQuickIntervalNs: UInt64 = 450_000_000
+
+    private enum HubEvent: Sendable {
+        case frame(String)
+        case state(ready: Bool, activityAt: Date)
+        case unauthorized
+    }
 
     private let gatewayUrl: String?
     private let operationId: String
     private let topicId: String
     private let api: LobeAPIClient
     private let urlSession: URLSession
+    private let hub: GatewayConnectionHub?
     private let clientId: String
 
     private var token: String?
@@ -388,11 +1184,17 @@ actor GatewayStreamClient {
     private var continuation: AsyncStream<GatewayStreamEvent>.Continuation?
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var connectWatchdogTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var hubSubscriptionId: UUID?
+    private var hubEventContinuation: AsyncStream<HubEvent>.Continuation?
+    private var hubConsumeTask: Task<Void, Never>?
 
     private var isStopped = false
+    private var isPolling = false
+    private var streamGeneration: UInt64 = 0
     private var startedAt = Date()
     private var lastWsActivityAt = Date()
     private var wsReady = false
@@ -412,7 +1214,8 @@ actor GatewayStreamClient {
         topicId: String,
         initialToken: String?,
         api: LobeAPIClient,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        hub: GatewayConnectionHub? = nil
     ) {
         self.gatewayUrl = gatewayUrl
         self.operationId = operationId
@@ -420,6 +1223,7 @@ actor GatewayStreamClient {
         self.token = initialToken
         self.api = api
         self.urlSession = urlSession
+        self.hub = hub
         self.clientId = "ios-\(UUID().uuidString.lowercased().prefix(12))"
         self.parser = GatewayStreamParser(operationId: operationId)
     }
@@ -449,6 +1253,9 @@ actor GatewayStreamClient {
     func start() -> AsyncStream<GatewayStreamEvent> {
         stopInternal(sendUnsubscribe: false)
         isStopped = false
+        isPolling = false
+        streamGeneration &+= 1
+        let gen = streamGeneration
         startedAt = Date()
         lastWsActivityAt = Date()
         wsReady = false
@@ -468,7 +1275,7 @@ actor GatewayStreamClient {
             continuation.onTermination = { [weak self] _ in
                 Task { await self?.stop() }
             }
-            Task { self.beginStreaming() }
+            Task { await self.beginStreaming(generation: gen) }
         }
     }
 
@@ -476,11 +1283,15 @@ actor GatewayStreamClient {
         stopInternal(sendUnsubscribe: true)
     }
 
-    func nudge() {
+    func nudge() async {
         guard !isStopped else { return }
         reconnectAttempts = 0
         scheduleNextPoll(delayNs: 0)
-        if !wsReady || webSocketTask == nil || Date().timeIntervalSince(lastWsActivityAt) > 15 {
+        if let hub {
+            await hub.nudge(gatewayUrl: gatewayUrl, token: token)
+            return
+        }
+        if !wsReady || webSocketTask == nil || Date().timeIntervalSince(lastWsActivityAt) > 10 {
             reconnectTask?.cancel()
             reconnectTask = nil
             if Self.deriveWebSocketBaseURL(from: gatewayUrl) != nil {
@@ -489,30 +1300,130 @@ actor GatewayStreamClient {
         }
     }
 
-    private func beginStreaming() {
-        guard !isStopped else { return }
-        if Self.deriveWebSocketBaseURL(from: gatewayUrl) != nil {
+    private func beginStreaming(generation: UInt64) async {
+        guard !isStopped, streamGeneration == generation else { return }
+        let hasGateway = Self.deriveWebSocketBaseURL(from: gatewayUrl) != nil
+        if hasGateway, let hub {
+            await attachToHub(hub, generation: generation)
+        } else if hasGateway {
             connectWebSocket()
         }
+        guard !isStopped, streamGeneration == generation else { return }
         scheduleNextPoll(delayNs: Self.pollFastIntervalNs)
+    }
+
+    private func attachToHub(_ hub: GatewayConnectionHub, generation: UInt64) async {
+        var capturedContinuation: AsyncStream<HubEvent>.Continuation?
+        let hubStream = AsyncStream<HubEvent> { cont in
+            capturedContinuation = cont
+        }
+        guard let streamCont = capturedContinuation else { return }
+        hubEventContinuation = streamCont
+        hubConsumeTask?.cancel()
+        hubConsumeTask = Task { [weak self] in
+            for await event in hubStream {
+                guard !Task.isCancelled, let self else { break }
+                await self.handleHubEvent(event, generation: generation)
+            }
+        }
+
+        let initialToken = (token?.isEmpty == false) ? token : nil
+        let subId = await hub.register(
+            operationId: operationId,
+            lastEventId: parser.lastEventId,
+            gatewayUrl: gatewayUrl,
+            token: initialToken,
+            onFrame: { frame in
+                streamCont.yield(.frame(frame))
+            },
+            onState: { ready, activityAt in
+                streamCont.yield(.state(ready: ready, activityAt: activityAt))
+            },
+            onUnauthorized: {
+                streamCont.yield(.unauthorized)
+            }
+        )
+
+        if isStopped || streamGeneration != generation {
+            await hub.unregister(operationId: operationId, id: subId)
+            return
+        }
+        hubSubscriptionId = subId
+    }
+
+    private func handleHubEvent(_ event: HubEvent, generation: UInt64) {
+        guard !isStopped, streamGeneration == generation else { return }
+        switch event {
+        case .state(let ready, let activityAt):
+            let wasReady = wsReady
+            wsReady = ready
+            lastWsActivityAt = activityAt
+            if ready {
+                wsEverReady = true
+                reconnectAttempts = 0
+                authRetryAttempts = 0
+                if !wasReady {
+                    parser.resetSnapshotSeqs()
+                    continuation?.yield(.connected(protocolVersion: 2))
+                }
+            } else if wasReady {
+                scheduleNextPoll(delayNs: Self.pollFastIntervalNs)
+            }
+
+        case .unauthorized:
+            continuation?.yield(.unauthorized)
+            continuation?.yield(.failed(message: "Session expired. Please sign in again."))
+            stopInternal(sendUnsubscribe: false)
+
+        case .frame(let text):
+            lastWsActivityAt = Date()
+            let output = parser.parseFrame(text)
+            for streamEvent in output.events {
+                if case .connected = streamEvent {
+                    wsReady = true
+                    wsEverReady = true
+                }
+                continuation?.yield(streamEvent)
+            }
+            switch output.action {
+            case .scheduleQuickPoll:
+                scheduleNextPoll(delayNs: Self.pollQuickIntervalNs)
+            case .closeAndFinish:
+                stopInternal(sendUnsubscribe: false)
+            case .sendSubscribe, .sendResume, .refreshTokenAndReconnect, nil:
+                break
+            }
+        }
     }
 
     private func stopInternal(sendUnsubscribe: Bool) {
         isStopped = true
         wsReady = false
+        streamGeneration &+= 1
         receiveTask?.cancel()
         receiveTask = nil
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         pollTask?.cancel()
         pollTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        hubConsumeTask?.cancel()
+        hubConsumeTask = nil
+        hubEventContinuation?.finish()
+        hubEventContinuation = nil
+
+        if let hub, let subId = hubSubscriptionId {
+            hubSubscriptionId = nil
+            let opId = operationId
+            Task { await hub.unregister(operationId: opId, id: subId) }
+        }
 
         if let task = webSocketTask {
             if sendUnsubscribe && protocolVersion == 2 {
-                let payload = "{\"type\":\"unsubscribe\",\"operationId\":\"\(operationId)\"}"
-                task.send(.string(payload)) { _ in }
+                wsSendJSON(["type": "unsubscribe", "operationId": operationId], on: task)
             }
             task.cancel(with: .goingAway, reason: nil)
             webSocketTask = nil
@@ -533,12 +1444,12 @@ actor GatewayStreamClient {
     }
 
     private func connectWebSocket() {
-        guard !isStopped else { return }
+        guard !isStopped, hub == nil else { return }
         guard let wsBase = Self.deriveWebSocketBaseURL(from: gatewayUrl) else { return }
 
         guard let currentToken = token, !currentToken.isEmpty else {
             needsTokenRefresh = true
-            scheduleReconnect()
+            scheduleReconnect(flushFirst: false)
             return
         }
 
@@ -547,11 +1458,12 @@ actor GatewayStreamClient {
         }
 
         receiveTask?.cancel()
+        connectWatchdogTask?.cancel()
         heartbeatTask?.cancel()
         webSocketTask?.cancel(with: .goingAway, reason: nil)
 
         var request = URLRequest(url: wsURL)
-        request.timeoutInterval = 30
+        request.timeoutInterval = 8
         request.assumesHTTP3Capable = false
         let task = urlSession.webSocketTask(with: request)
         task.maximumMessageSize = Self.maxMessageBytes
@@ -563,12 +1475,24 @@ actor GatewayStreamClient {
         task.resume()
 
         if connProtocol == 1 {
-            sendJSON(["type": "auth", "token": currentToken], on: task)
+            wsSendJSON(["type": "auth", "token": currentToken], on: task)
+        }
+
+        connectWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.connectWatchdogNs)
+            guard !Task.isCancelled else { return }
+            await self?.handleConnectWatchdogTimeout(for: task, connProtocol: connProtocol)
         }
 
         receiveTask = Task { [weak self] in
             await self?.runReceiveLoop(task: task, connProtocol: connProtocol)
         }
+    }
+
+    private func handleConnectWatchdogTimeout(for task: URLSessionWebSocketTask, connProtocol: Int) {
+        guard !isStopped, webSocketTask === task, !wsReady else { return }
+        task.cancel(with: .goingAway, reason: nil)
+        handleDisconnect(readyInThisConn: false, connProtocol: connProtocol)
     }
 
     private func runReceiveLoop(task: URLSessionWebSocketTask, connProtocol: Int) async {
@@ -578,16 +1502,7 @@ actor GatewayStreamClient {
                 let message = try await task.receive()
                 if isStopped || webSocketTask !== task { break }
                 lastWsActivityAt = Date()
-                let text: String
-                switch message {
-                case .string(let s):
-                    text = s
-                case .data(let d):
-                    text = String(data: d, encoding: .utf8) ?? ""
-                @unknown default:
-                    continue
-                }
-                guard !text.isEmpty else { continue }
+                guard let text = wsDecodeMessage(message), !text.isEmpty else { continue }
 
                 let output = parser.parseFrame(text)
                 for event in output.events {
@@ -598,6 +1513,8 @@ actor GatewayStreamClient {
                         preReadyV2Failures = 0
                         reconnectAttempts = 0
                         authRetryAttempts = 0
+                        connectWatchdogTask?.cancel()
+                        connectWatchdogTask = nil
                         startHeartbeat(for: task)
                     }
                     continuation?.yield(event)
@@ -612,7 +1529,7 @@ actor GatewayStreamClient {
                     if let lastId, !lastId.isEmpty {
                         payload["lastEventId"] = lastId
                     }
-                    sendJSON(payload, on: task)
+                    wsSendJSON(payload, on: task)
 
                 case .sendResume(let lastId):
                     var payload: [String: Any] = [
@@ -622,7 +1539,7 @@ actor GatewayStreamClient {
                     if let lastId, !lastId.isEmpty {
                         payload["lastEventId"] = lastId
                     }
-                    sendJSON(payload, on: task)
+                    wsSendJSON(payload, on: task)
 
                 case .refreshTokenAndReconnect:
                     needsTokenRefresh = true
@@ -651,6 +1568,8 @@ actor GatewayStreamClient {
 
     private func handleDisconnect(readyInThisConn: Bool, connProtocol: Int) {
         wsReady = false
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         webSocketTask = nil
@@ -663,6 +1582,8 @@ actor GatewayStreamClient {
             if !triedV1Fallback && preReadyV2Failures >= 2 {
                 triedV1Fallback = true
                 protocolVersion = 1
+                let session = urlSession
+                Task { await TRPCClient.flushSession(session) }
                 connectWebSocket()
                 return
             }
@@ -674,7 +1595,7 @@ actor GatewayStreamClient {
         }
 
         scheduleNextPoll(delayNs: Self.pollFastIntervalNs)
-        scheduleReconnect()
+        scheduleReconnect(flushFirst: true)
     }
 
     private func startHeartbeat(for task: URLSessionWebSocketTask) {
@@ -686,26 +1607,22 @@ actor GatewayStreamClient {
                 guard let self else { break }
                 let stillActive = await self.isActiveSocket(task)
                 guard stillActive else { break }
-                let pingOk = await self.sendPing(on: task)
+                let pingOk = await wsSendPingWithTimeout(on: task, timeoutNs: Self.pingTimeoutNs)
                 guard !Task.isCancelled else { break }
                 if !pingOk {
                     await self.handleHeartbeatFailure(for: task)
                     break
                 }
-                let jsonOk = await self.sendJSONChecked(["type": "heartbeat"], on: task)
+                let jsonOk = await wsSendJSONCheckedWithTimeout(
+                    ["type": "heartbeat"],
+                    on: task,
+                    timeoutNs: Self.pingTimeoutNs
+                )
                 guard !Task.isCancelled else { break }
                 if !jsonOk {
                     await self.handleHeartbeatFailure(for: task)
                     break
                 }
-            }
-        }
-    }
-
-    private func sendPing(on task: URLSessionWebSocketTask) async -> Bool {
-        await withCheckedContinuation { continuation in
-            task.sendPing { error in
-                continuation.resume(returning: error == nil)
             }
         }
     }
@@ -720,8 +1637,8 @@ actor GatewayStreamClient {
         !isStopped && webSocketTask === task && wsReady
     }
 
-    private func scheduleReconnect() {
-        guard !isStopped, reconnectTask == nil else { return }
+    private func scheduleReconnect(flushFirst: Bool = false) {
+        guard !isStopped, hub == nil, reconnectTask == nil else { return }
 
         if needsTokenRefresh && authRetryAttempts >= Self.maxAuthRetries {
             continuation?.yield(.unauthorized)
@@ -751,7 +1668,12 @@ actor GatewayStreamClient {
             reconnectAttempts += 1
         }
 
+        let session = urlSession
         reconnectTask = Task { [weak self] in
+            if flushFirst {
+                await TRPCClient.flushSession(session)
+            }
+            guard !Task.isCancelled else { return }
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled else { return }
             await self?.performReconnect()
@@ -760,14 +1682,14 @@ actor GatewayStreamClient {
 
     private func performReconnect() async {
         reconnectTask = nil
-        guard !isStopped else { return }
+        guard !isStopped, hub == nil else { return }
 
         if needsTokenRefresh {
             do {
                 let fresh = try await api.issueGatewayToken(topicId: topicId)
                 guard !isStopped else { return }
                 guard let fresh, !fresh.isEmpty else {
-                    scheduleReconnect()
+                    scheduleReconnect(flushFirst: false)
                     return
                 }
                 token = fresh
@@ -782,7 +1704,7 @@ actor GatewayStreamClient {
                 return
             } catch {
                 guard !isStopped else { return }
-                scheduleReconnect()
+                scheduleReconnect(flushFirst: false)
                 return
             }
         }
@@ -816,12 +1738,19 @@ actor GatewayStreamClient {
 
     private func pollStatusOnce() async {
         pollTask = nil
-        guard !isStopped else { return }
+        guard !isStopped, !isPolling else { return }
+        let gen = streamGeneration
+        isPolling = true
+        defer {
+            if streamGeneration == gen {
+                isPolling = false
+            }
+        }
         pollCount += 1
 
         do {
             let status = try await api.getOperationStatus(operationId: operationId)
-            guard !isStopped else { return }
+            guard !isStopped, streamGeneration == gen else { return }
 
             guard let status else {
                 nullPollCount += 1
@@ -849,7 +1778,7 @@ actor GatewayStreamClient {
                 continuation?.yield(.syncNeeded)
             }
         } catch let error as APIError where error.isUnauthorized {
-            guard !isStopped else { return }
+            guard !isStopped, streamGeneration == gen else { return }
             continuation?.yield(.unauthorized)
             continuation?.yield(.failed(message: "Session expired. Please sign in again."))
             stopInternal(sendUnsubscribe: false)
@@ -858,26 +1787,8 @@ actor GatewayStreamClient {
             // Ignore transient network poll errors; retry on schedule
         }
 
-        scheduleNextPoll()
-    }
-
-    private func sendJSON(_ object: [String: Any], on task: URLSessionWebSocketTask) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let text = String(data: data, encoding: .utf8) else {
-            return
-        }
-        task.send(.string(text)) { _ in }
-    }
-
-    private func sendJSONChecked(_ object: [String: Any], on task: URLSessionWebSocketTask) async -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let text = String(data: data, encoding: .utf8) else {
-            return false
-        }
-        return await withCheckedContinuation { continuation in
-            task.send(.string(text)) { error in
-                continuation.resume(returning: error == nil)
-            }
+        if !isStopped, streamGeneration == gen {
+            scheduleNextPoll()
         }
     }
 }
