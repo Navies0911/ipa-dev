@@ -4,9 +4,12 @@ struct SignInView: View {
     @Bindable var appState: AppState
     @Environment(\.appTheme) private var theme
 
+    @State private var authMode: AuthMode = .signIn
     @State private var serverURLInput: String = ""
+    @State private var displayName: String = ""
     @State private var email: String = ""
     @State private var password: String = ""
+    @State private var confirmPassword: String = ""
     @State private var showPassword: Bool = false
     @State private var isSubmitting: Bool = false
     @State private var isCheckingServer: Bool = false
@@ -17,7 +20,18 @@ struct SignInView: View {
     @State private var normalizedWebLoginURL: String = ""
     @FocusState private var focusedField: Field?
 
-    private enum Field { case server, email, password }
+    private enum AuthMode: String, Hashable, CaseIterable, Identifiable {
+        case signIn, signUp
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .signIn: return "邮箱登录"
+            case .signUp: return "邮箱注册"
+            }
+        }
+    }
+
+    private enum Field { case server, name, email, password, confirmPassword }
 
     var body: some View {
         ZStack {
@@ -25,9 +39,10 @@ struct SignInView: View {
             theme.ambientGlow.ignoresSafeArea().allowsHitTesting(false)
 
             ScrollView {
-                VStack(spacing: 26) {
-                    Spacer(minLength: 48)
+                VStack(spacing: 22) {
+                    Spacer(minLength: 44)
                     headerSection
+                    modeSwitcher
                     formCard
                     actionsSection
                     statusSlot
@@ -75,23 +90,59 @@ struct SignInView: View {
                     .font(OCTypography.displayEmpty)
                     .tracking(-0.4)
                     .foregroundStyle(theme.textPrimary)
-                Text("连接你的自托管 LobeHub 实例")
-                    .font(.system(size: 14.5))
+                Text(authMode == .signIn ? "使用已授权邮箱登录你的工作台" : "仅支持管理员在后台授权的邮箱注册")
+                    .font(.system(size: 14))
                     .foregroundStyle(theme.textMuted)
             }
         }
     }
 
+    private var modeSwitcher: some View {
+        SegmentedPill(options: AuthMode.allCases, selection: $authMode) { $0.title }
+            .onChange(of: authMode) { _, _ in
+                errorMessage = nil
+                password = ""
+                confirmPassword = ""
+            }
+    }
+
     private var formCard: some View {
         VStack(spacing: 0) {
             serverRow
+            if authMode == .signUp {
+                OCHairline().padding(.leading, 46)
+                nameRow
+            }
             OCHairline().padding(.leading, 46)
             emailRow
             OCHairline().padding(.leading, 46)
             passwordRow
+            if authMode == .signUp {
+                OCHairline().padding(.leading, 46)
+                confirmPasswordRow
+            }
         }
         .ocSurfaceRaised(cornerRadius: 18, isFocused: focusedField != nil)
         .animation(OCMotion.layout, value: focusedField)
+        .animation(OCMotion.layout, value: authMode)
+    }
+
+    private var nameRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "person")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(focusedField == .name ? theme.accentPrimary : theme.textMuted)
+                .frame(width: 22)
+            TextField("昵称（可选）", text: $displayName)
+                .textContentType(.name)
+                .submitLabel(.next)
+                .focused($focusedField, equals: .name)
+                .font(.system(size: 15))
+                .foregroundStyle(theme.textPrimary)
+                .onSubmit { focusedField = .email }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 52)
     }
 
     private var serverRow: some View {
@@ -213,12 +264,18 @@ struct SignInView: View {
             }
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .textContentType(.password)
-            .submitLabel(.go)
+            .textContentType(authMode == .signIn ? .password : .newPassword)
+            .submitLabel(authMode == .signIn ? .go : .next)
             .focused($focusedField, equals: .password)
             .font(.system(size: 15))
             .foregroundStyle(theme.textPrimary)
-            .onSubmit { Task { await submitSignIn() } }
+            .onSubmit {
+                if authMode == .signUp {
+                    focusedField = .confirmPassword
+                } else {
+                    Task { await submitAuth() }
+                }
+            }
 
             Button {
                 showPassword.toggle()
@@ -236,14 +293,40 @@ struct SignInView: View {
         .frame(minHeight: 52)
     }
 
+    private var confirmPasswordRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.rotation")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(focusedField == .confirmPassword ? theme.accentPrimary : theme.textMuted)
+                .frame(width: 22)
+            Group {
+                if showPassword {
+                    TextField("确认密码", text: $confirmPassword)
+                } else {
+                    SecureField("确认密码", text: $confirmPassword)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .textContentType(.newPassword)
+            .submitLabel(.go)
+            .focused($focusedField, equals: .confirmPassword)
+            .font(.system(size: 15))
+            .foregroundStyle(theme.textPrimary)
+            .onSubmit { Task { await submitAuth() } }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 52)
+    }
+
     private var actionsSection: some View {
         VStack(spacing: 14) {
             Button {
-                Task { await submitSignIn() }
+                Task { await submitAuth() }
             } label: {
                 ZStack {
                     HStack(spacing: 6) {
-                        Text("登录")
+                        Text(authMode == .signIn ? "登录" : "注册并登录")
                             .font(.system(size: 15.5, weight: .semibold))
                         Image(systemName: "arrow.right")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -312,7 +395,7 @@ struct SignInView: View {
                     Spacer(minLength: 4)
                     if canSubmit && !isSubmitting {
                         Button("重试") {
-                            Task { await submitSignIn() }
+                            Task { await submitAuth() }
                         }
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(theme.statusError)
@@ -349,9 +432,13 @@ struct SignInView: View {
     }
 
     private var canSubmit: Bool {
-        !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let baseOk = !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !password.isEmpty
+        if authMode == .signUp {
+            return baseOk && !confirmPassword.isEmpty
+        }
+        return baseOk
     }
 
     private func verifyServer() async {
@@ -369,9 +456,22 @@ struct SignInView: View {
         serverReachable = ok
     }
 
-    private func submitSignIn() async {
+    private func submitAuth() async {
         focusedField = nil
         errorMessage = nil
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if authMode == .signUp {
+            if password.count < 8 {
+                errorMessage = "密码长度至少需要 8 位。"
+                appState.hapticErrorNonce &+= 1
+                return
+            }
+            if password != confirmPassword {
+                errorMessage = "两次输入的密码不一致。"
+                appState.hapticErrorNonce &+= 1
+                return
+            }
+        }
         isSubmitting = true
         defer { isSubmitting = false }
 
@@ -379,14 +479,24 @@ struct SignInView: View {
             let normalized = try appState.authService.normalizeServerURL(serverURLInput)
             lastVerifiedURL = normalized
             serverURLInput = normalized
-            let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-            let user = try await appState.authService.signInEmail(
-                serverURL: normalized,
-                email: trimmedEmail,
-                password: password
-            )
+            let user: AuthUser
+            if authMode == .signUp {
+                user = try await appState.authService.signUpEmail(
+                    serverURL: normalized,
+                    email: trimmedEmail,
+                    password: password,
+                    name: displayName
+                )
+            } else {
+                user = try await appState.authService.signInEmail(
+                    serverURL: normalized,
+                    email: trimmedEmail,
+                    password: password
+                )
+            }
             serverReachable = true
             password = ""
+            confirmPassword = ""
             await appState.completeSignIn(user: user, serverURL: normalized)
         } catch {
             errorMessage = SignInErrorFormatter.describe(error: error)

@@ -50,7 +50,7 @@ struct EmptyChatView: View {
 
     private var selectedDevice: DeviceItem? {
         guard let did = appState.selectedDeviceId else { return nil }
-        return appState.devices.first(where: { $0.deviceId == did })
+        return appState.devices.first(where: { $0.deviceId == did && $0.online })
     }
 
     private var timeGreeting: String {
@@ -178,24 +178,26 @@ struct EmptyChatView: View {
                     appState.selectedDeviceId = nil
                 } label: {
                     if appState.selectedDeviceId == nil {
-                        Label("云端 · LobeHub", systemImage: "checkmark")
+                        Label("云端", systemImage: "checkmark")
                     } else {
-                        Label("云端 · LobeHub", systemImage: "cloud")
+                        Label("云端", systemImage: "cloud")
                     }
                 }
                 if !appState.devices.isEmpty {
                     Divider()
                     ForEach(appState.devices) { device in
                         Button {
+                            guard device.online else { return }
                             appState.selectedDeviceId = device.deviceId
                         } label: {
                             let suffix = device.online ? "在线" : "离线"
-                            if appState.selectedDeviceId == device.deviceId {
+                            if device.online && appState.selectedDeviceId == device.deviceId {
                                 Label("\(device.displayName) (\(suffix))", systemImage: "checkmark")
                             } else {
                                 Text("\(device.displayName) (\(suffix))")
                             }
                         }
+                        .disabled(!device.online)
                     }
                 }
             } label: {

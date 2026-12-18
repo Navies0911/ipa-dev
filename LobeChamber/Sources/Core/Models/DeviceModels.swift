@@ -39,6 +39,8 @@ struct DeviceWorkingDir: Codable, Hashable, Sendable, Identifiable {
 struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
     var id: String { deviceId }
     var deviceId: String
+    var userId: String?
+    var scope: String?
     var hostname: String?
     var friendlyName: String?
     var platform: String?
@@ -61,6 +63,8 @@ struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
 
     init(
         deviceId: String,
+        userId: String? = nil,
+        scope: String? = nil,
         hostname: String? = nil,
         friendlyName: String? = nil,
         platform: String? = nil,
@@ -72,6 +76,8 @@ struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
         appVersion: String? = nil
     ) {
         self.deviceId = deviceId
+        self.userId = userId
+        self.scope = scope
         self.hostname = hostname
         self.friendlyName = friendlyName
         self.platform = platform
@@ -84,7 +90,7 @@ struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceId, id, hostname, friendlyName, platform, architecture
+        case deviceId, id, userId, scope, hostname, friendlyName, platform, architecture
         case defaultCwd, workingDirs, online
         case lastSeen, lastSeenAt
         case appVersion, metadata
@@ -95,6 +101,8 @@ struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
         self.deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId)
             ?? container.decodeIfPresent(String.self, forKey: .id)
             ?? ""
+        self.userId = try? container.decodeIfPresent(String.self, forKey: .userId)
+        self.scope = try? container.decodeIfPresent(String.self, forKey: .scope)
         self.hostname = try container.decodeIfPresent(String.self, forKey: .hostname)
         self.friendlyName = try container.decodeIfPresent(String.self, forKey: .friendlyName)
         self.platform = try container.decodeIfPresent(String.self, forKey: .platform)
@@ -112,6 +120,8 @@ struct DeviceItem: Codable, Hashable, Sendable, Identifiable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(deviceId, forKey: .deviceId)
+        try container.encodeIfPresent(userId, forKey: .userId)
+        try container.encodeIfPresent(scope, forKey: .scope)
         try container.encodeIfPresent(hostname, forKey: .hostname)
         try container.encodeIfPresent(friendlyName, forKey: .friendlyName)
         try container.encodeIfPresent(platform, forKey: .platform)

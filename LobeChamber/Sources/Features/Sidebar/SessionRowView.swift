@@ -39,8 +39,8 @@ struct SessionRowView: View {
     }
 
     private var linkedDevice: DeviceItem? {
-        guard let did = topic.metadata?.deviceId, !did.isEmpty else { return nil }
-        return appState.devices.first(where: { $0.deviceId == did })
+        guard let did = topic.metadata?.effectiveDeviceId, !did.isEmpty else { return nil }
+        return appState.devices.first(where: { $0.deviceId == did && $0.online })
     }
 
     var body: some View {
@@ -150,9 +150,9 @@ struct SessionRowView: View {
 
     @ViewBuilder
     private var leadingGlyph: some View {
-        // Single state indicator per row; only read fastTick when actively running
+        // Isolate clock.fastTick inside StatusIndicator's leaf spinner so row body never ticks at 4 Hz
         if bucket != .recent {
-            StatusIndicator(bucket: bucket, tick: isRunning ? appState.clock.fastTick : 0, size: 12)
+            StatusIndicator(bucket: bucket, clock: appState.clock, size: 12)
                 .frame(width: 14, height: 14)
         }
     }
@@ -160,11 +160,7 @@ struct SessionRowView: View {
     @ViewBuilder
     private var trailingMeta: some View {
         if isRunning, let start = liveRun?.startedAt ?? topic.updatedAt {
-            let _ = appState.clock.slowTick
-            let elapsed = max(0, Date().timeIntervalSince(start))
-            Text(Formatters.elapsed(elapsed))
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(theme.statusRunning)
+            SessionElapsedLabel(clock: appState.clock, startDate: start, color: theme.statusRunning)
         } else if bucket == .unread, let start = liveRun?.startedAt, let end = liveRun?.completedAt {
             Text(Formatters.elapsed(max(0, end.timeIntervalSince(start))))
                 .font(.system(size: 11.5).monospacedDigit())
@@ -255,5 +251,19 @@ struct SessionRowView: View {
         } label: {
             Label("删除", systemImage: "trash")
         }
+    }
+}
+
+private struct SessionElapsedLabel: View {
+    let clock: StatusClock
+    let startDate: Date
+    let color: Color
+
+    var body: some View {
+        let _ = clock.slowTick
+        let elapsed = max(0, Date().timeIntervalSince(startDate))
+        Text(Formatters.elapsed(elapsed))
+            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(color)
     }
 }

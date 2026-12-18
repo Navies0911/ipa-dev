@@ -24,7 +24,8 @@ struct ModelPickerSheet: View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return allChatModels }
         return allChatModels.filter {
-            $0.displayName.lowercased().contains(q)
+            $0.friendlyLabel.lowercased().contains(q)
+                || $0.displayName.lowercased().contains(q)
                 || $0.shortLabel.lowercased().contains(q)
                 || $0.id.lowercased().contains(q)
                 || $0.providerId.lowercased().contains(q)
@@ -32,17 +33,17 @@ struct ModelPickerSheet: View {
     }
 
     private func isSmartRouting(_ model: ModelItem) -> Bool {
-        let lower = model.id.lowercased()
-        guard lower.hasPrefix("group/") else { return false }
-        let keywords = ["auto", "balanced", "fast", "high-quality", "engineering"]
-        return keywords.contains(where: { lower.contains($0) })
+        model.isSmartRoutingGroup
     }
 
     private var sections: [ModelSection] {
         let smart = filteredModels
             .filter { isSmartRouting($0) }
-            .sorted { $0.shortLabel.localizedCaseInsensitiveCompare($1.shortLabel) == .orderedAscending }
-        let direct = filteredModels.filter { !isSmartRouting($0) }
+            .sorted { $0.friendlyLabel.localizedCaseInsensitiveCompare($1.friendlyLabel) == .orderedAscending }
+        let flagship = filteredModels
+            .filter { $0.isDirectFlagship }
+            .sorted { $0.friendlyLabel.localizedCaseInsensitiveCompare($1.friendlyLabel) == .orderedAscending }
+        let others = filteredModels.filter { !isSmartRouting($0) && !$0.isDirectFlagship }
 
         var result: [ModelSection] = []
         if !smart.isEmpty {
@@ -54,8 +55,17 @@ struct ModelPickerSheet: View {
                 models: smart
             ))
         }
+        if !flagship.isEmpty {
+            result.append(ModelSection(
+                id: "__flagship__",
+                title: "旗舰直连模型",
+                icon: "cpu",
+                isSmart: false,
+                models: flagship
+            ))
+        }
 
-        let byProvider = Dictionary(grouping: direct, by: \.providerId)
+        let byProvider = Dictionary(grouping: others, by: \.providerId)
         let sortedProviders = byProvider.keys.sorted { lhs, rhs in
             if lhs == appState.defaultProviderId && rhs != appState.defaultProviderId { return true }
             if rhs == appState.defaultProviderId && lhs != appState.defaultProviderId { return false }
@@ -63,7 +73,7 @@ struct ModelPickerSheet: View {
         }
         for provider in sortedProviders {
             let items = (byProvider[provider] ?? []).sorted {
-                $0.shortLabel.localizedCaseInsensitiveCompare($1.shortLabel) == .orderedAscending
+                $0.friendlyLabel.localizedCaseInsensitiveCompare($1.friendlyLabel) == .orderedAscending
             }
             result.append(ModelSection(
                 id: provider,
@@ -181,6 +191,36 @@ struct ModelPickerSheet: View {
                 .listRowBackground(theme.statusErrorBg)
             }
 
+            if let active = appState.activeModel, active.isDirectFlagship {
+                Section {
+                    Picker("思考等级", selection: Binding(
+                        get: { appState.activeReasoningEffort },
+                        set: { next in Task { await appState.setReasoningEffort(next) } }
+                    )) {
+                        ForEach(active.supportedReasoningEfforts) { level in
+                            Text(level.shortLabel).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.vertical, 2)
+                } header: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "brain")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(theme.accentPrimary)
+                        Text("推理思考等级 · \(active.friendlyLabel)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .textCase(nil)
+                } footer: {
+                    Text(appState.activeReasoningEffort.desc)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.textMuted)
+                }
+                .listRowBackground(theme.bgElevated)
+            }
+
             if sections.isEmpty {
                 ContentUnavailableView.search(text: searchText)
                     .listRowBackground(Color.clear)
@@ -234,7 +274,7 @@ struct ModelPickerSheet: View {
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(model.shortLabel)
+                    Text(model.friendlyLabel)
                         .font(.system(size: 15, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)

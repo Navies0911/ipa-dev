@@ -8,11 +8,18 @@ struct ChatScreenView: View {
     @Environment(\.appTheme) private var theme
 
     @State private var isPinnedToBottom: Bool = true
+    @State private var isProgrammaticScrolling: Bool = false
+    @State private var isNavigatorOpen: Bool = false
+    @State private var scrollTask: Task<Void, Never>?
+    @State private var highlightClearTask: Task<Void, Never>?
+    @State private var lastAutoScrollAt: Date = .distantPast
+    @State private var lastScrolledHighlightId: String?
     @State private var isRenameAlertPresented: Bool = false
     @State private var renameDraft: String = ""
     @State private var isDeleteConfirmPresented: Bool = false
     @State private var pendingDeleteTurn: NormalizedTurn?
 
+    private let topSentinelID = "chat-top-sentinel"
     private let bottomSentinelID = "chat-bottom-sentinel"
 
     private var currentTitle: String {
@@ -34,6 +41,10 @@ struct ChatScreenView: View {
         appState.activeNormalizedTurns
     }
 
+    private var userTurns: [NormalizedTurn] {
+        turns.filter { $0.role == "user" }
+    }
+
     private var isEmpty: Bool {
         turns.isEmpty && appState.activeLiveRun == nil
     }
@@ -41,11 +52,6 @@ struct ChatScreenView: View {
     private var activeMessagesError: String? {
         guard let tid = appState.activeTopicId else { return nil }
         return appState.messagesErrorByTopic[tid] ?? appState.messagesError
-    }
-
-    private var liveScrollKey: String {
-        guard let run = appState.activeLiveRun else { return "" }
-        return "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(run.activeTools.count)|\(run.status.rawValue)"
     }
 
     var body: some View {
@@ -375,24 +381,53 @@ struct ChatScreenView: View {
                 } else if isEmpty {
                     EmptyChatView(appState: appState)
                 } else {
+                    let editingId = appState.editingMessageId
+                    let isRunning = appState.isCurrentChatRunning
+                    let codeSize = appState.settings.codeFontScale.pointSize
+                    let baseURL = appState.currentServerURL
+                    let loadingFiles = appState.loadingPreviewFileIds
+                    let highlightedId = appState.highlightedMessageId
+
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            Color.clear.frame(height: 8)
-                            ForEach(turns) { turn in
-                                MessageTurnView(
-                                    appState: appState,
-                                    turn: turn,
-                                    isHighlighted: appState.highlightedMessageId == turn.id,
-                                    onRequestDelete: { target in
-                                        pendingDeleteTurn = target
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(height: 8)
+                                .id(topSentinelID)
+
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(turns) { turn in
+                                    let rowFileIds = Set(
+                                        (turn.files + turn.exportedFiles)
+                                            .map(\.id)
+                                            .filter { loadingFiles.contains($0) }
+                                    )
+                                    MessageTurnRow(
+                                        appState: appState,
+                                        turn: turn,
+                                        isHighlighted: highlightedId == turn.id,
+                                        isEditing: editingId == turn.id,
+                                        isChatRunning: isRunning,
+                                        codeFontSize: codeSize,
+                                        serverBaseURL: baseURL,
+                                        loadingFileIds: rowFileIds,
+                                        onRequestDelete: { target in
+                                            pendingDeleteTurn = target
+                                        }
+                                    )
+                                    .equatable()
+                                    .id(turn.id)
+                                }
+                            }
+
+                            LiveRunSlotView(
+                                appState: appState,
+                                onStreamProgress: {
+                                    if isPinnedToBottom {
+                                        scheduleThrottledAutoScroll(proxy: proxy)
                                     }
-                                )
-                                .id(turn.id)
-                            }
-                            if let run = appState.activeLiveRun, shouldRenderLiveRunOverlay(run) {
-                                liveRunView(run)
-                                    .id("live-run-\(run.runKey)")
-                            }
+                                }
+                            )
+
                             ForEach(appState.activeInterventions) { item in
                                 InterventionCardView(intervention: item) { approved, text in
                                     await appState.resolveIntervention(item, approved: approved, responseText: text)
@@ -400,21 +435,28 @@ struct ChatScreenView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 6)
                             }
+
+                            // Keep sentinel OUTSIDE LazyVStack so ScrollViewProxy.scrollTo always locates it
                             Color.clear
-                                .frame(height: 16)
+                                .frame(height: 20)
                                 .id(bottomSentinelID)
-                                .onAppear { isPinnedToBottom = true }
-                                .onDisappear { isPinnedToBottom = false }
+                                .onAppear {
+                                    isPinnedToBottom = true
+                                }
+                                .onDisappear {
+                                    if !isProgrammaticScrolling {
+                                        isPinnedToBottom = false
+                                    }
+                                }
                         }
                     }
                     .scrollDismissesKeyboard(.interactively)
                     .onChange(of: appState.scrollToBottomNonce) { _, _ in
                         scrollToBottom(proxy: proxy, animated: false)
                     }
-                    .onChange(of: liveScrollKey) { _, _ in
-                        if isPinnedToBottom {
-                            scrollToBottom(proxy: proxy, animated: false)
-                        }
+                    .onChange(of: appState.activeTopicId) { _, _ in
+                        isNavigatorOpen = false
+                        lastScrolledHighlightId = nil
                     }
                     .onChange(of: turns.count) { _, _ in
                         if isPinnedToBottom {
@@ -422,11 +464,15 @@ struct ChatScreenView: View {
                         }
                     }
                     .onChange(of: appState.highlightedMessageId) { _, targetId in
-                        if let targetId {
-                            withAnimation(OCMotion.layout) {
-                                proxy.scrollTo(targetId, anchor: .center)
-                            }
+                        if let targetId, targetId != lastScrolledHighlightId {
+                            scrollToTurn(id: targetId, proxy: proxy, updateHighlight: false)
+                        } else if targetId == nil {
+                            lastScrolledHighlightId = nil
                         }
+                    }
+                    .onDisappear {
+                        scrollTask?.cancel()
+                        highlightClearTask?.cancel()
                     }
                     .overlay(alignment: .top) {
                         LinearGradient(
@@ -448,29 +494,189 @@ struct ChatScreenView: View {
                     }
                 }
 
-                if !isPinnedToBottom && !isEmpty {
-                    Button {
-                        isPinnedToBottom = true
-                        scrollToBottom(proxy: proxy, animated: true)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                            .frame(width: 36, height: 36)
-                            .ocSurfaceFloating(cornerRadius: 18)
+                if !isEmpty && !isNavigatorOpen {
+                    VStack(spacing: 8) {
+                        if userTurns.count >= 2 {
+                            Button {
+                                withAnimation(OCMotion.popup) {
+                                    isNavigatorOpen = true
+                                }
+                                appState.hapticSelectionNonce &+= 1
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "list.number")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text("\(userTurns.count)")
+                                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                }
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 36, minHeight: 34)
+                                .ocSurfaceFloating(cornerRadius: 17)
+                            }
+                            .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                            .transition(.scale(scale: 0.85).combined(with: .opacity))
+                            .accessibilityLabel("打开提问导航（共 \(userTurns.count) 轮）")
+                        }
+
+                        if !isPinnedToBottom {
+                            Button {
+                                scrollToBottom(proxy: proxy, animated: true)
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .frame(width: 36, height: 36)
+                                    .ocSurfaceFloating(cornerRadius: 18)
+                            }
+                            .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                            .transition(.scale(scale: 0.85).combined(with: .opacity))
+                            .accessibilityLabel("回到底部")
+                        }
                     }
-                    .buttonStyle(.plain)
                     .padding(.trailing, 16)
                     .padding(.bottom, 12)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
-                    .accessibilityLabel("回到底部")
+                }
+
+                if isNavigatorOpen && !isEmpty {
+                    TurnNavigatorOverlay(
+                        userTurns: userTurns,
+                        highlightedTurnId: appState.highlightedMessageId,
+                        onJumpToTurn: { turnId in
+                            withAnimation(OCMotion.popup) {
+                                isNavigatorOpen = false
+                            }
+                            scrollToTurn(id: turnId, proxy: proxy, updateHighlight: true)
+                        },
+                        onJumpTop: {
+                            withAnimation(OCMotion.popup) {
+                                isNavigatorOpen = false
+                            }
+                            scrollToTop(proxy: proxy)
+                        },
+                        onJumpBottom: {
+                            withAnimation(OCMotion.popup) {
+                                isNavigatorOpen = false
+                            }
+                            scrollToBottom(proxy: proxy, animated: true)
+                        },
+                        onDismiss: {
+                            withAnimation(OCMotion.popup) {
+                                isNavigatorOpen = false
+                            }
+                        }
+                    )
+                    .zIndex(20)
                 }
             }
             .animation(OCMotion.popup, value: isPinnedToBottom)
+            .animation(OCMotion.popup, value: isNavigatorOpen)
         }
     }
 
-    private func shouldRenderLiveRunOverlay(_ run: LiveRunState) -> Bool {
+    private func scheduleThrottledAutoScroll(proxy: ScrollViewProxy) {
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoScrollAt) >= 0.16 else { return }
+        lastAutoScrollAt = now
+        proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+    }
+
+    private func scrollToTop(proxy: ScrollViewProxy) {
+        scrollTask?.cancel()
+        isProgrammaticScrolling = true
+        isPinnedToBottom = false
+        let firstId = turns.first?.id
+        withAnimation(OCMotion.layout) {
+            proxy.scrollTo(topSentinelID, anchor: .top)
+        }
+        scrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            if let firstId {
+                proxy.scrollTo(firstId, anchor: .top)
+            }
+            proxy.scrollTo(topSentinelID, anchor: .top)
+            isProgrammaticScrolling = false
+        }
+    }
+
+    private func scrollToTurn(id: String, proxy: ScrollViewProxy, updateHighlight: Bool) {
+        scrollTask?.cancel()
+        isProgrammaticScrolling = true
+        isPinnedToBottom = false
+        lastScrolledHighlightId = id
+        if updateHighlight {
+            appState.highlightedMessageId = id
+            highlightClearTask?.cancel()
+            highlightClearTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                if appState.highlightedMessageId == id {
+                    appState.highlightedMessageId = nil
+                }
+            }
+        }
+        withAnimation(OCMotion.layout) {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        scrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(110))
+            guard !Task.isCancelled else { return }
+            withAnimation(OCMotion.layout) {
+                proxy.scrollTo(id, anchor: .center)
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            isProgrammaticScrolling = false
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        scrollTask?.cancel()
+        isProgrammaticScrolling = true
+        let lastTurnId = turns.last?.id
+        let hasLive = appState.activeLiveRun != nil
+        if animated {
+            withAnimation(OCMotion.layout) {
+                proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+        }
+        // Two-pass settle accounts for LazyVStack height estimation as tall rows materialize
+        scrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled else { return }
+            if !hasLive, let lastTurnId {
+                proxy.scrollTo(lastTurnId, anchor: .bottom)
+            }
+            proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+            isProgrammaticScrolling = false
+            isPinnedToBottom = true
+        }
+    }
+
+    private func badgeColor(for bucket: TopicStatusBucket) -> Color {
+        switch bucket {
+        case .attention: return theme.statusAttention
+        case .running: return theme.statusRunning
+        case .unread: return theme.statusCompleted
+        case .failed: return theme.statusError
+        default: return theme.textMuted
+        }
+    }
+}
+
+/// Isolates streaming text/reasoning/clock reads so `ChatScreenView.body` stays cold during 4 Hz ticks.
+private struct LiveRunSlotView: View {
+    @Bindable var appState: AppState
+    let onStreamProgress: () -> Void
+    @Environment(\.appTheme) private var theme
+
+    private func shouldRender(_ run: LiveRunState) -> Bool {
         switch run.status {
         case .connecting, .running, .waitingForHuman, .error:
             return true
@@ -479,11 +685,23 @@ struct ChatScreenView: View {
         }
     }
 
+    var body: some View {
+        if let run = appState.activeLiveRun, shouldRender(run) {
+            let progressKey = "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(run.activeTools.count)|\(run.status.rawValue)"
+            liveRunContent(run)
+                .id("live-run-\(run.runKey)")
+                .onChange(of: progressKey) { _, _ in
+                    onStreamProgress()
+                }
+        }
+    }
+
     @ViewBuilder
-    private func liveRunView(_ run: LiveRunState) -> some View {
+    private func liveRunContent(_ run: LiveRunState) -> some View {
         let fileService = appState.files
         let trimmedStream = run.streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
         let showStreamMarkdown = !trimmedStream.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmedStream)
+        let isActive = (run.status == .running || run.status == .connecting)
         let draftShape = UnevenRoundedRectangle(
             topLeadingRadius: 18,
             bottomLeadingRadius: 18,
@@ -494,7 +712,6 @@ struct ChatScreenView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             if run.runKey.hasPrefix("draft-") && !run.promptPreview.isEmpty {
-                // Show draft optimistic prompt while awaiting resolved topicId
                 HStack {
                     Spacer(minLength: 44)
                     Text(run.promptPreview)
@@ -509,12 +726,11 @@ struct ChatScreenView: View {
             }
 
             if !run.streamingReasoning.isEmpty || !run.activeTools.isEmpty {
-                ToolActivityView(
+                LiveToolActivityClockView(
+                    clock: appState.clock,
                     reasoning: run.streamingReasoning.isEmpty ? nil : run.streamingReasoning,
-                    reasoningDuration: nil,
                     tools: run.activeTools,
-                    isStreaming: run.status == .running || run.status == .connecting,
-                    clockTick: appState.clock.fastTick,
+                    isStreaming: isActive,
                     onOpenWorkspace: { appState.openWorkspace() }
                 )
             }
@@ -536,15 +752,15 @@ struct ChatScreenView: View {
                     imageLoader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
                     serverBaseURL: appState.currentServerURL
                 )
-            } else if run.status == .connecting || run.status == .running {
+                .equatable()
+            } else if isActive {
                 HStack(spacing: 8) {
-                    StatusIndicator(bucket: .running, tick: appState.clock.fastTick, size: 12)
-                    let _ = appState.clock.slowTick
-                    let elapsed = max(0, Date().timeIntervalSince(run.startedAt))
-                    Text(run.status == .connecting ? "正在连接助手…" : "正在思考 · \(Formatters.elapsed(elapsed))")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(theme.textMuted)
-                        .monospacedDigit()
+                    StatusIndicator(bucket: .running, clock: appState.clock, size: 12)
+                    LiveElapsedStatusText(
+                        clock: appState.clock,
+                        startedAt: run.startedAt,
+                        isConnecting: run.status == .connecting
+                    )
                 }
                 .padding(.vertical, 4)
             }
@@ -609,24 +825,39 @@ struct ChatScreenView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
+}
 
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(OCMotion.layout) {
-                proxy.scrollTo(bottomSentinelID, anchor: .bottom)
-            }
-        } else {
-            proxy.scrollTo(bottomSentinelID, anchor: .bottom)
-        }
+private struct LiveToolActivityClockView: View {
+    let clock: StatusClock
+    let reasoning: String?
+    let tools: [ToolExecution]
+    let isStreaming: Bool
+    let onOpenWorkspace: () -> Void
+
+    var body: some View {
+        ToolActivityView(
+            reasoning: reasoning,
+            reasoningDuration: nil,
+            tools: tools,
+            isStreaming: isStreaming,
+            clockTick: isStreaming ? clock.fastTick : 0,
+            onOpenWorkspace: onOpenWorkspace
+        )
     }
+}
 
-    private func badgeColor(for bucket: TopicStatusBucket) -> Color {
-        switch bucket {
-        case .attention: return theme.statusAttention
-        case .running: return theme.statusRunning
-        case .unread: return theme.statusCompleted
-        case .failed: return theme.statusError
-        default: return theme.textMuted
-        }
+private struct LiveElapsedStatusText: View {
+    let clock: StatusClock
+    let startedAt: Date
+    let isConnecting: Bool
+    @Environment(\.appTheme) private var theme
+
+    var body: some View {
+        let _ = clock.slowTick
+        let elapsed = max(0, Date().timeIntervalSince(startedAt))
+        Text(isConnecting ? "正在连接…" : "正在思考 · \(Formatters.elapsed(elapsed))")
+            .font(.system(size: 13.5))
+            .foregroundStyle(theme.textMuted)
+            .monospacedDigit()
     }
 }

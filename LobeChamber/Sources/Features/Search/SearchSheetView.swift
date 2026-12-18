@@ -68,7 +68,7 @@ struct SearchSheetView: View {
         return List {
             if trimmed.isEmpty {
                 Section("最近对话") {
-                    ForEach(appState.topics.prefix(8)) { topic in
+                    ForEach(appState.visibleTopics.prefix(8)) { topic in
                         topicRow(topic)
                             .listRowBackground(theme.bgElevated)
                             .listRowSeparatorTint(theme.divider)
@@ -193,16 +193,19 @@ struct SearchSheetView: View {
             return
         }
 
-        // Instant local topic title filter
+        // Instant local topic title filter (only visible topics)
         let lower = trimmed.lowercased()
-        topicHits = appState.topics.filter { $0.displayTitle.lowercased().contains(lower) }
+        topicHits = appState.visibleTopics.filter { $0.displayTitle.lowercased().contains(lower) }
 
         searchTask = Task {
             // Instant offline FTS5 message search
             if let db = appState.database,
                let offline = try? await db.searchMessagesOffline(query: trimmed, limit: 30),
                !Task.isCancelled {
-                messageHits = offline
+                messageHits = offline.filter { hit in
+                    guard let tid = hit.topicId else { return false }
+                    return appState.isTopicIdVisible(tid)
+                }
             }
 
             guard !appState.isOffline else { return }
@@ -215,15 +218,21 @@ struct SearchSheetView: View {
             async let remoteTopicsTask = appState.api.searchTopics(keywords: trimmed, agentId: nil)
             async let remoteMsgsTask = appState.api.searchMessages(keywords: trimmed, limit: 30)
 
-            let remoteTopics = (try? await remoteTopicsTask) ?? []
-            let remoteMsgs = (try? await remoteMsgsTask) ?? []
+            let remoteTopics = ((try? await remoteTopicsTask) ?? []).filter { appState.isTopicVisible($0) }
+            let remoteMsgs = ((try? await remoteMsgsTask) ?? []).filter { hit in
+                guard let tid = hit.topicId else { return false }
+                return appState.isTopicIdVisible(tid)
+            }
             guard !Task.isCancelled else { return }
 
             var seenTopics = Set<String>()
-            topicHits = (remoteTopics + topicHits).filter { seenTopics.insert($0.id).inserted }
+            topicHits = (remoteTopics + topicHits).filter { appState.isTopicVisible($0) && seenTopics.insert($0.id).inserted }
 
             var seenMsgs = Set<String>()
-            messageHits = (remoteMsgs + messageHits).filter { seenMsgs.insert($0.id).inserted }
+            messageHits = (remoteMsgs + messageHits).filter { hit in
+                guard let tid = hit.topicId, appState.isTopicIdVisible(tid) else { return false }
+                return seenMsgs.insert(hit.id).inserted
+            }
         }
     }
 }

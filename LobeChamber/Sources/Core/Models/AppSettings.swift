@@ -37,6 +37,7 @@ struct AppSettings: Codable, Hashable, Sendable {
     var preferredProviderId: String?
     var fastModelOverrideId: String?
     var fastProviderOverrideId: String?
+    var reasoningEffortByModel: [String: String]
 
     init(
         themePreset: ThemePreset = .porcelain,
@@ -53,7 +54,8 @@ struct AppSettings: Codable, Hashable, Sendable {
         preferredModelId: String? = nil,
         preferredProviderId: String? = nil,
         fastModelOverrideId: String? = nil,
-        fastProviderOverrideId: String? = nil
+        fastProviderOverrideId: String? = nil,
+        reasoningEffortByModel: [String: String] = [:]
     ) {
         self.themePreset = themePreset
         self.appearanceMode = appearanceMode
@@ -70,6 +72,7 @@ struct AppSettings: Codable, Hashable, Sendable {
         self.preferredProviderId = preferredProviderId
         self.fastModelOverrideId = fastModelOverrideId
         self.fastProviderOverrideId = fastProviderOverrideId
+        self.reasoningEffortByModel = reasoningEffortByModel
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -79,7 +82,7 @@ struct AppSettings: Codable, Hashable, Sendable {
         case notifyOnCompletion, keepAwakeInTerminal
         case pinnedToolIds, manuallyRenamedTopicIds
         case preferredModelId, preferredProviderId
-        case fastModelOverrideId, fastProviderOverrideId
+        case fastModelOverrideId, fastProviderOverrideId, reasoningEffortByModel
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +102,7 @@ struct AppSettings: Codable, Hashable, Sendable {
         self.preferredProviderId = try? container.decodeIfPresent(String.self, forKey: .preferredProviderId)
         self.fastModelOverrideId = try? container.decodeIfPresent(String.self, forKey: .fastModelOverrideId)
         self.fastProviderOverrideId = try? container.decodeIfPresent(String.self, forKey: .fastProviderOverrideId)
+        self.reasoningEffortByModel = (try? container.decodeIfPresent([String: String].self, forKey: .reasoningEffortByModel)) ?? [:]
     }
 
     private static let storageKey = "io.github.navies0911.lobechamber.settings.v1"

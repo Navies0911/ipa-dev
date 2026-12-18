@@ -176,6 +176,76 @@ struct AuthService: Sendable {
         throw APIError.unauthorized("登录响应未包含有效的会话凭据，请重试或改用网页登录。")
     }
 
+    func signUpEmail(serverURL: String, email: String, password: String, name: String? = nil) async throws -> AuthUser {
+        let base = try normalizeServerURL(serverURL)
+        guard let url = URL(string: "\(base)/api/auth/sign-up/email") else {
+            throw APIError.invalidServerURL
+        }
+
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var body: [String: String] = [
+            "email": trimmedEmail,
+            "password": password,
+            "name": trimmedName.isEmpty ? (trimmedEmail.split(separator: "@").first.map(String.init) ?? "User") : trimmedName,
+        ]
+        if let nameVal = name?.trimmingCharacters(in: .whitespacesAndNewlines), !nameVal.isEmpty {
+            body["name"] = nameVal
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await perform(request, isIdempotent: false, label: "/api/auth/sign-up/email")
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid HTTP response")
+        }
+
+        if !(200..<300).contains(http.statusCode) {
+            let rawText = String(data: data, encoding: .utf8) ?? ""
+            if http.statusCode == 403 || rawText.contains("EMAIL_NOT_ALLOWED") {
+                throw APIError.httpError(statusCode: 403, message: "该邮箱尚未被管理员授权注册，请联系管理员在后台添加后重试。")
+            }
+            if http.statusCode == 409 || rawText.contains("USER_ALREADY_EXISTS") || rawText.lowercased().contains("already exists") {
+                throw APIError.httpError(statusCode: 409, message: "该邮箱已注册，请直接切换至「邮箱登录」。")
+            }
+            let errMessage = parseAuthErrorMessage(from: data) ?? "注册失败"
+            throw APIError.httpError(statusCode: http.statusCode, message: errMessage)
+        }
+
+        let headers = stringHeaders(from: http)
+        let cookies = SessionStore.parseSetCookieHeaders(headers, for: url)
+        let now = Date()
+        let activeCookies = cookies.filter { !$0.value.isEmpty && ($0.expiresDate.map { $0 > now } ?? true) }
+
+        var parsedUser: AuthUser?
+        if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+           let userVal = json["user"], userVal != .null,
+           let userData = try? JSONEncoder().encode(userVal) {
+            parsedUser = try? TRPCClient.makeDecoder().decode(AuthUser.self, from: userData)
+        }
+
+        try await sessionStore.saveSession(serverURL: base, cookies: cookies, user: parsedUser)
+
+        if !activeCookies.isEmpty, let parsedUser {
+            return parsedUser
+        }
+        if let verified = try await getSession() {
+            let hasStoredCookie = (await sessionStore.cookieHeader(for: url))?.isEmpty == false
+            if hasStoredCookie || !activeCookies.isEmpty {
+                return verified
+            }
+        }
+        // Fallback: sign in directly with the newly registered credentials
+        return try await signInEmail(serverURL: base, email: trimmedEmail, password: password)
+    }
+
     func importWebCookies(serverURL: String, cookies: [HTTPCookie]) async throws -> AuthUser {
         let base = try normalizeServerURL(serverURL)
         guard let url = URL(string: base), let host = url.host?.lowercased() else {

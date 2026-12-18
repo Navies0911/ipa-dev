@@ -176,6 +176,26 @@ final class AppState {
     var cancelledDraftKeys: Set<String> = []
     var titleVersions: [String: Int] = [:]
     var protectedTitleUntil: [String: (title: String, until: Date)] = [:]
+    private static let lastSignedInUserIdKey = "io.github.navies0911.lobechamber.lastUserId.v1"
+
+    struct PendingStreamChunk {
+        var text: String
+        var replace: Bool
+    }
+
+    private struct NormalizedTurnsCacheEntry {
+        let topicId: String
+        let revision: Int
+        let rootBranchIndex: Int?
+        let pendingBranchParentId: String?
+        let turns: [NormalizedTurn]
+    }
+
+    var messagesRevisionByTopic: [String: Int] = [:]
+    @ObservationIgnored private var normalizedTurnsCache: NormalizedTurnsCacheEntry?
+    @ObservationIgnored var pendingStreamText: [String: PendingStreamChunk] = [:]
+    @ObservationIgnored var pendingStreamReasoning: [String: PendingStreamChunk] = [:]
+    @ObservationIgnored var streamFlushTasks: [String: Task<Void, Never>] = [:]
     private var messageLRUOrder: [String] = []
     private let maxCachedTopics = 50
     private var devicePollTask: Task<Void, Never>?
@@ -235,12 +255,12 @@ final class AppState {
         if liveRuns.values.contains(where: { $0.status == .connecting || $0.status == .running || $0.status == .waitingForHuman }) {
             return true
         }
-        return topics.contains(where: { $0.status == .running || $0.status == .waitingForHuman })
+        return topics.contains(where: { isTopicVisible($0) && ($0.status == .running || $0.status == .waitingForHuman) })
     }
 
     var highestBackgroundBadgeBucket: TopicStatusBucket? {
         var best: TopicStatusBucket?
-        for topic in topics where topic.id != activeTopicId {
+        for topic in topics where topic.id != activeTopicId && isTopicVisible(topic) {
             let bucket = TopicGrouping.bucket(for: topic, liveRun: liveRuns[topic.id])
             switch bucket {
             case .attention:
@@ -279,6 +299,11 @@ final class AppState {
         return chatModels.first ?? models.first
     }
 
+    var activeReasoningEffort: ReasoningEffort {
+        guard let model = activeModel else { return .auto }
+        return model.normalizedReasoningEffort(settings.reasoningEffortByModel[model.id])
+    }
+
     var activeMessages: [ChatMessage] {
         guard let tid = activeTopicId else { return [] }
         return messagesByTopic[tid] ?? []
@@ -286,36 +311,97 @@ final class AppState {
 
     var activeNormalizedTurns: [NormalizedTurn] {
         guard let tid = activeTopicId else { return [] }
+        let rev = messagesRevisionByTopic[tid] ?? 0
+        let rootIdx = rootBranchIndexByTopic[tid]
+        let pendingParent = pendingBranchParentIds[tid]
+        if let cached = normalizedTurnsCache,
+           cached.topicId == tid,
+           cached.revision == rev,
+           cached.rootBranchIndex == rootIdx,
+           cached.pendingBranchParentId == pendingParent {
+            return cached.turns
+        }
         let raw = messagesByTopic[tid] ?? []
-        return MessageNormalizer.normalize(
+        let turns = MessageNormalizer.normalize(
             raw,
-            rootBranchIndex: rootBranchIndexByTopic[tid],
-            allowPendingBranch: pendingBranchParentIds[tid] != nil
+            rootBranchIndex: rootIdx,
+            allowPendingBranch: pendingParent != nil
         )
+        normalizedTurnsCache = NormalizedTurnsCacheEntry(
+            topicId: tid,
+            revision: rev,
+            rootBranchIndex: rootIdx,
+            pendingBranchParentId: pendingParent,
+            turns: turns
+        )
+        return turns
+    }
+
+    func boundDeviceId(for topic: TopicItem) -> String? {
+        if let runDid = liveRuns[topic.id]?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !runDid.isEmpty {
+            return runDid
+        }
+        if let metaDid = topic.metadata?.effectiveDeviceId {
+            return metaDid
+        }
+        if let wdId = topic.projectWorkingDirectoryId {
+            for dirs in workingDirsByProject.values {
+                if let match = dirs.first(where: { $0.id == wdId }),
+                   let wdDid = match.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !wdDid.isEmpty {
+                    return wdDid
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Only show cloud topics or topics bound to an owned, currently ONLINE device.
+    /// Offline and non-owned device conversations are strictly hidden.
+    func isTopicVisible(_ topic: TopicItem) -> Bool {
+        guard let did = boundDeviceId(for: topic) else { return true }
+        return devices.contains(where: { $0.deviceId == did && $0.online })
+    }
+
+    func isTopicIdVisible(_ topicId: String) -> Bool {
+        if let topic = topics.first(where: { $0.id == topicId }) {
+            return isTopicVisible(topic)
+        }
+        if let runDid = liveRuns[topicId]?.deviceId, !runDid.isEmpty {
+            return devices.contains(where: { $0.deviceId == runDid && $0.online })
+        }
+        return true
+    }
+
+    var visibleTopics: [TopicItem] {
+        topics.filter { isTopicVisible($0) }
     }
 
     var activeTopicDevice: DeviceItem? {
-        if let did = activeTopic?.metadata?.deviceId ?? activeLiveRun?.deviceId {
-            return devices.first(where: { $0.deviceId == did })
+        if let topic = activeTopic, let did = boundDeviceId(for: topic) {
+            return devices.first(where: { $0.deviceId == did && $0.online })
+        }
+        if let did = activeLiveRun?.deviceId, !did.isEmpty {
+            return devices.first(where: { $0.deviceId == did && $0.online })
         }
         if activeTopicId == nil, let did = selectedDeviceId {
-            return devices.first(where: { $0.deviceId == did })
+            return devices.first(where: { $0.deviceId == did && $0.online })
         }
         return nil
     }
 
     var workspaceTargetDevice: DeviceItem? {
-        if let did = selectedDeviceId, let d = devices.first(where: { $0.deviceId == did }) {
+        if let did = selectedDeviceId, let d = devices.first(where: { $0.deviceId == did && $0.online }) {
             return d
         }
-        if let topicDevice = activeTopicDevice {
+        if let topicDevice = activeTopicDevice, topicDevice.online {
             return topicDevice
         }
-        return devices.first(where: { $0.online }) ?? devices.first
+        return devices.first(where: { $0.online })
     }
 
     var isActiveTopicBoundToOfflineDevice: Bool {
-        guard let did = activeTopic?.metadata?.deviceId, !did.isEmpty else { return false }
+        guard let topic = activeTopic, let did = boundDeviceId(for: topic), !did.isEmpty else { return false }
         guard let device = devices.first(where: { $0.deviceId == did }) else { return true }
         return !device.online
     }
@@ -385,12 +471,12 @@ final class AppState {
                     model: run.model,
                     createdAt: run.startedAt,
                     updatedAt: run.startedAt,
-                    metadata: TopicMetadata(deviceId: run.deviceId)
+                    metadata: TopicMetadata(deviceId: run.deviceId, boundDeviceId: run.deviceId)
                 ),
                 at: 0
             )
         }
-        return result
+        return result.filter { isTopicVisible($0) }
     }
 
     func resolveFastModel() -> (provider: String, model: String)? {
@@ -449,6 +535,44 @@ final class AppState {
     }
 
     // MARK: - Bootstrap & Auth
+    private func wipeUserScopedLocalCachesAndMemory() async {
+        if let db = database {
+            try? await db.clearAll()
+        }
+        try? files.clearPreviewCache()
+        MarkdownRenderCache.shared.removeAll()
+        normalizedTurnsCache = nil
+        messagesRevisionByTopic = [:]
+        messagesByTopic = [:]
+        rootBranchIndexByTopic = [:]
+        pendingBranchParentIds = [:]
+        messageLRUOrder = []
+        topics = []
+        projects = []
+        projectTopicsMap = [:]
+        workingDirsByProject = [:]
+        devices = []
+        deviceRunningCounts = [:]
+        connectors = []
+        agents = []
+        models = []
+        activeAgentId = ""
+        activeTopicId = nil
+        activeDraftKey = nil
+        selectedDeviceId = nil
+        selectedProjectId = nil
+        liveRuns = [:]
+        pendingInterventions = [:]
+        cancelledDraftKeys = []
+        namingTopicIds = []
+        updateSettings { s in
+            s.manuallyRenamedTopicIds = []
+            s.pinnedToolIds = []
+            s.reasoningEffortByModel = [:]
+            s.autoToolsEnabled = true
+        }
+    }
+
     func bootstrap() async {
         authPhase = .checking
         isUnauthorizedHalted = false
@@ -457,14 +581,23 @@ final class AppState {
             authPhase = .signedOut
             return
         }
+        let lastUserId = UserDefaults.standard.string(forKey: Self.lastSignedInUserIdKey)
         currentServerURL = saved.serverURL
         cachedUser = saved.user
         hasCachedSession = true
 
-        await loadOfflineCache()
+        if let savedUid = saved.user?.id, !savedUid.isEmpty, savedUid == lastUserId {
+            await loadOfflineCache()
+        }
 
         do {
             if let user = try await authService.getSession() {
+                if let lastUserId, !lastUserId.isEmpty, lastUserId != user.id {
+                    await wipeUserScopedLocalCachesAndMemory()
+                } else if saved.user?.id != nil && saved.user?.id != user.id {
+                    await wipeUserScopedLocalCachesAndMemory()
+                }
+                UserDefaults.standard.set(user.id, forKey: Self.lastSignedInUserIdKey)
                 cachedUser = user
                 isOffline = false
                 isConnectionWarmed = true
@@ -474,16 +607,20 @@ final class AppState {
                 await refreshWorkspaceData(silent: false)
                 await restoreActiveTopicIfNeeded()
             } else {
+                await wipeUserScopedLocalCachesAndMemory()
+                UserDefaults.standard.removeObject(forKey: Self.lastSignedInUserIdKey)
                 authPhase = .signedOut
                 hasCachedSession = false
             }
         } catch let error as APIError where error.isUnauthorized {
+            await wipeUserScopedLocalCachesAndMemory()
+            UserDefaults.standard.removeObject(forKey: Self.lastSignedInUserIdKey)
             authPhase = .signedOut
             hasCachedSession = false
             stopDevicePolling()
         } catch {
             await DiagnosticsLogger.shared.log("auth", "Bootstrap network error: \(error.localizedDescription)")
-            if let user = saved.user, !topics.isEmpty {
+            if let user = saved.user, user.id == lastUserId, !topics.isEmpty {
                 // Graceful offline cache mode instead of infinite spinner
                 isOffline = true
                 authPhase = .signedIn(user)
@@ -502,6 +639,13 @@ final class AppState {
     }
 
     func completeSignIn(user: AuthUser, serverURL: String) async {
+        let prevUserId = UserDefaults.standard.string(forKey: Self.lastSignedInUserIdKey)
+        let serverChanged = !currentServerURL.isEmpty && currentServerURL != serverURL
+        if serverChanged || (prevUserId != nil && prevUserId != user.id) {
+            stopAllLiveRuns()
+            await wipeUserScopedLocalCachesAndMemory()
+        }
+        UserDefaults.standard.set(user.id, forKey: Self.lastSignedInUserIdKey)
         currentServerURL = serverURL
         cachedUser = user
         hasCachedSession = true
@@ -517,14 +661,15 @@ final class AppState {
         await refreshWorkspaceData(silent: false)
     }
 
-    func signOut(clearLocalCache: Bool = false) async {
+    func signOut(clearLocalCache: Bool = true) async {
         stopDevicePolling()
         stopAllLiveRuns()
         clock.pause()
         await authService.signOut()
-        if clearLocalCache, let db = database {
-            try? await db.clearAll()
-        }
+        UserDefaults.standard.removeObject(forKey: Self.lastSignedInUserIdKey)
+        // Always wipe local cache & user-scoped caches on sign-out to prevent cross-account leakage
+        _ = clearLocalCache
+        await wipeUserScopedLocalCachesAndMemory()
         isLeftDrawerOpen = false
         isRightDrawerOpen = false
         isSettingsPresented = false
@@ -636,12 +781,14 @@ final class AppState {
 
     func storeMessagesInMemory(_ messages: [ChatMessage], forTopicId topicId: String) {
         messagesByTopic[topicId] = messages
+        messagesRevisionByTopic[topicId, default: 0] &+= 1
         messageLRUOrder.removeAll { $0 == topicId }
         messageLRUOrder.append(topicId)
         while messageLRUOrder.count > maxCachedTopics {
             let evicted = messageLRUOrder.removeFirst()
             if evicted != activeTopicId && liveRuns[evicted] == nil {
                 messagesByTopic.removeValue(forKey: evicted)
+                messagesRevisionByTopic.removeValue(forKey: evicted)
             }
         }
     }
@@ -664,6 +811,8 @@ final class AppState {
             try? await db.clearAll()
         }
         try? files.clearPreviewCache()
+        MarkdownRenderCache.shared.removeAll()
+        normalizedTurnsCache = nil
         showToast("已清除本地缓存")
     }
 
@@ -764,6 +913,17 @@ final class AppState {
                     ?? agents.first?.id
                     ?? ""
             }
+            if !activeAgentId.isEmpty,
+               let idx = agents.firstIndex(where: { $0.id == activeAgentId }),
+               agents[idx].chatConfig == nil {
+                let targetId = activeAgentId
+                if let full = try? await client.getAgentConfig(agentId: targetId),
+                   let curIdx = agents.firstIndex(where: { $0.id == targetId }) {
+                    agents[curIdx].systemRole = full.systemRole ?? agents[curIdx].systemRole
+                    agents[curIdx].params = full.params ?? agents[curIdx].params
+                    agents[curIdx].chatConfig = full.chatConfig ?? agents[curIdx].chatConfig
+                }
+            }
             return true
         }
 
@@ -852,9 +1012,10 @@ final class AppState {
         }
         isLoadingModels = false
 
-        await refreshTopicsOnly()
-        await refreshProjectsAndDirs()
+        // Load devices & working dirs BEFORE topics so offline-device chats never flash
         await refreshDevicesAndStatus()
+        await refreshProjectsAndDirs()
+        await refreshTopicsOnly()
         await refreshConnectors()
 
         if lastSyncError == nil { isOffline = false }
@@ -900,7 +1061,16 @@ final class AppState {
                 if item.projectId == nil { item.projectId = prev.projectId }
                 if item.projectWorkingDirectoryId == nil { item.projectWorkingDirectoryId = prev.projectWorkingDirectoryId }
                 if item.agentId == nil { item.agentId = prev.agentId }
-                if item.metadata == nil { item.metadata = prev.metadata }
+                if item.metadata == nil {
+                    item.metadata = prev.metadata
+                } else if let prevMeta = prev.metadata {
+                    var meta = item.metadata ?? TopicMetadata()
+                    if meta.runningOperation == nil { meta.runningOperation = prevMeta.runningOperation }
+                    if meta.lastSettledOperationId == nil { meta.lastSettledOperationId = prevMeta.lastSettledOperationId }
+                    if meta.deviceId == nil { meta.deviceId = prevMeta.deviceId }
+                    if meta.boundDeviceId == nil { meta.boundDeviceId = prevMeta.boundDeviceId }
+                    item.metadata = meta
+                }
                 if let pDate = prev.updatedAt, let iDate = item.updatedAt, pDate > iDate {
                     item.updatedAt = pDate
                 }
@@ -911,6 +1081,11 @@ final class AppState {
                 if item.metadata?.deviceId == nil, let oldDev = old.metadata?.deviceId {
                     var meta = item.metadata ?? TopicMetadata()
                     meta.deviceId = oldDev
+                    item.metadata = meta
+                }
+                if item.metadata?.boundDeviceId == nil, let oldBound = old.metadata?.boundDeviceId {
+                    var meta = item.metadata ?? TopicMetadata()
+                    meta.boundDeviceId = oldBound
                     item.metadata = meta
                 }
             }
@@ -1011,12 +1186,30 @@ final class AppState {
             async let devTask = api.listDevices()
             async let summaryTask = api.getRunningSummary()
             let fetchedDevices = try await devTask
-            devices = fetchedDevices.sorted { a, b in
+            let uid = currentUser?.id
+            let owned = fetchedDevices.filter { d in
+                let ownerMatch = (d.userId == nil || uid == nil || d.userId == uid)
+                let notSharedWorkspace = (d.scope != "workspace")
+                return ownerMatch && notSharedWorkspace
+            }
+            devices = owned.sorted { a, b in
                 if a.online != b.online { return a.online && !b.online }
                 return (a.lastSeen ?? .distantPast) > (b.lastSeen ?? .distantPast)
             }
+            let onlineIds = Set(devices.filter(\.online).map(\.deviceId))
             if let summaries = try? await summaryTask {
-                deviceRunningCounts = Dictionary(uniqueKeysWithValues: summaries.map { ($0.deviceId, $0.count) })
+                deviceRunningCounts = Dictionary(
+                    uniqueKeysWithValues: summaries.filter { onlineIds.contains($0.deviceId) }.map { ($0.deviceId, $0.count) }
+                )
+            }
+            if let sel = selectedDeviceId, !onlineIds.contains(sel) {
+                selectedDeviceId = nil
+            }
+            if let cur = activeTopic, !isTopicVisible(cur) {
+                startNewChat()
+            }
+            if isRightDrawerOpen && workspaceTargetDevice == nil {
+                isRightDrawerOpen = false
             }
             if let db = database {
                 let snap = devices
@@ -1059,7 +1252,7 @@ final class AppState {
     }
 
     private func restoreActiveTopicIfNeeded() async {
-        guard activeTopicId == nil, let first = topics.first else { return }
+        guard activeTopicId == nil, let first = topics.first(where: { isTopicVisible($0) }) else { return }
         await selectTopic(topicId: first.id, closeDrawers: false)
     }
 
@@ -1074,12 +1267,20 @@ final class AppState {
 
     func startNewChat(projectId: String? = nil, deviceId: String? = nil) {
         // NEVER cancel running tasks when creating a new chat!
+        // Always default to cloud and the single default inbox agent.
+        if let inboxId = agents.first(where: { $0.slug == "inbox" })?.id {
+            activeAgentId = inboxId
+        }
         activeTopicId = nil
         activeDraftKey = nil
         clearInlineEditState()
         messagesError = nil
         if let projectId { selectedProjectId = projectId }
-        if let deviceId { selectedDeviceId = deviceId }
+        if let deviceId, devices.contains(where: { $0.deviceId == deviceId && $0.online }) {
+            selectedDeviceId = deviceId
+        } else {
+            selectedDeviceId = nil
+        }
         isLeftDrawerOpen = false
         hapticSelectionNonce &+= 1
     }
@@ -1121,13 +1322,21 @@ final class AppState {
             return
         }
 
+        if let topic = topics.first(where: { $0.id == topicId }), !isTopicVisible(topic) {
+            showToast("该对话所属设备已离线，暂不可查看")
+            return
+        }
+
         activeDraftKey = nil
         activeTopicId = topicId
         messagesError = messagesErrorByTopic[topicId]
 
         if let topic = topics.first(where: { $0.id == topicId }) {
-            if let devId = topic.metadata?.deviceId {
+            if let devId = boundDeviceId(for: topic),
+               devices.contains(where: { $0.deviceId == devId && $0.online }) {
                 selectedDeviceId = devId
+            } else {
+                selectedDeviceId = nil
             }
             if topic.status == .unread || topic.status == .completed {
                 await markTopicRead(topicId: topicId)
@@ -1307,6 +1516,89 @@ final class AppState {
         }
     }
 
+    func syncAgentModelAndEffort(
+        agentId: String,
+        modelId: String?,
+        providerId: String?,
+        effort: ReasoningEffort,
+        updateModel: Bool
+    ) async {
+        guard !agentId.isEmpty else { return }
+        var ag = agents.first(where: { $0.id == agentId })
+        if ag == nil || ag?.chatConfig == nil {
+            if let full = try? await api.getAgentConfig(agentId: agentId) {
+                if let idx = agents.firstIndex(where: { $0.id == agentId }) {
+                    agents[idx].systemRole = full.systemRole ?? agents[idx].systemRole
+                    agents[idx].params = full.params ?? agents[idx].params
+                    agents[idx].chatConfig = full.chatConfig ?? agents[idx].chatConfig
+                    ag = agents[idx]
+                } else {
+                    ag = full
+                }
+            }
+        }
+        let targetModel = modelId.flatMap { mid in models.first(where: { $0.id == mid }) } ?? activeModel
+        let supportsEffort = targetModel?.isDirectFlagship ?? false
+        let normalizedEff: ReasoningEffort = supportsEffort ? effort : .auto
+
+        var curParams: [String: JSONValue] = [:]
+        if case .object(let existingParams) = ag?.params {
+            curParams = existingParams
+        }
+        if normalizedEff == .auto {
+            curParams.removeValue(forKey: "reasoning_effort")
+        } else {
+            curParams["reasoning_effort"] = .string(normalizedEff.rawValue)
+        }
+
+        var curChatConfig: [String: JSONValue] = [:]
+        if case .object(let existingCfg) = ag?.chatConfig {
+            curChatConfig = existingCfg
+        }
+        curChatConfig["enableReasoningEffort"] = .bool(normalizedEff != .auto)
+
+        var patch: [String: JSONValue] = [
+            "params": .object(curParams),
+            "chatConfig": .object(curChatConfig),
+        ]
+        if updateModel, let mid = modelId, !mid.isEmpty {
+            patch["model"] = .string(mid)
+            if let pid = providerId, !pid.isEmpty {
+                patch["provider"] = .string(pid)
+            }
+        }
+        try? await api.updateAgentConfig(agentId: agentId, value: patch)
+        if let idx = agents.firstIndex(where: { $0.id == agentId }) {
+            if updateModel, let mid = modelId, !mid.isEmpty {
+                agents[idx].model = mid
+                if let pid = providerId, !pid.isEmpty {
+                    agents[idx].provider = pid
+                }
+            }
+            agents[idx].params = .object(curParams)
+            agents[idx].chatConfig = .object(curChatConfig)
+        }
+    }
+
+    func setReasoningEffort(_ effort: ReasoningEffort) async {
+        guard let model = activeModel, model.isDirectFlagship else { return }
+        let normalized = model.normalizedReasoningEffort(effort.rawValue)
+        updateSettings { s in
+            s.reasoningEffortByModel[model.id] = normalized.rawValue
+        }
+        let targetAgentId = activeTopic?.agentId ?? activeAgentId
+        if !targetAgentId.isEmpty {
+            await syncAgentModelAndEffort(
+                agentId: targetAgentId,
+                modelId: model.id,
+                providerId: model.providerId,
+                effort: normalized,
+                updateModel: false
+            )
+        }
+        hapticSelectionNonce &+= 1
+    }
+
     func selectModel(_ model: ModelItem) async {
         updateSettings { s in
             s.preferredModelId = model.id
@@ -1319,17 +1611,14 @@ final class AppState {
             try? await api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
         }
         let targetAgentId = activeTopic?.agentId ?? activeAgentId
-        if !targetAgentId.isEmpty,
-           let aIdx = agents.firstIndex(where: { $0.id == targetAgentId }),
-           (agents[aIdx].model != model.id || agents[aIdx].provider != model.providerId) {
-            agents[aIdx].model = model.id
-            agents[aIdx].provider = model.providerId
-            try? await api.updateAgentConfig(
+        let effort = model.normalizedReasoningEffort(settings.reasoningEffortByModel[model.id])
+        if !targetAgentId.isEmpty {
+            await syncAgentModelAndEffort(
                 agentId: targetAgentId,
-                value: [
-                    "model": .string(model.id),
-                    "provider": .string(model.providerId),
-                ]
+                modelId: model.id,
+                providerId: model.providerId,
+                effort: effort,
+                updateModel: true
             )
         }
         hapticSelectionNonce &+= 1
@@ -1379,7 +1668,19 @@ final class AppState {
     }
 
     func openWorkspace(for deviceId: String? = nil, tab: WorkspaceTab? = nil) {
-        if let deviceId { selectedDeviceId = deviceId }
+        if let deviceId {
+            guard let target = devices.first(where: { $0.deviceId == deviceId && $0.online }) else {
+                showToast("该设备当前已离线")
+                return
+            }
+            selectedDeviceId = target.deviceId
+        } else {
+            guard let firstOnline = workspaceTargetDevice ?? devices.first(where: { $0.online }) else {
+                showToast("暂无在线设备")
+                return
+            }
+            selectedDeviceId = firstOnline.deviceId
+        }
         if let tab { activeWorkspaceTab = tab }
         isLeftDrawerOpen = false
         isRightDrawerOpen = true

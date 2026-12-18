@@ -228,7 +228,8 @@ enum TopicGrouping {
                 mergedMeta = TopicMetadata(
                     runningOperation: prev.metadata?.runningOperation ?? topic.metadata?.runningOperation,
                     lastSettledOperationId: prev.metadata?.lastSettledOperationId ?? topic.metadata?.lastSettledOperationId,
-                    deviceId: prev.metadata?.deviceId ?? topic.metadata?.deviceId
+                    deviceId: prev.metadata?.deviceId ?? topic.metadata?.deviceId,
+                    boundDeviceId: prev.metadata?.boundDeviceId ?? topic.metadata?.boundDeviceId
                 )
             } else {
                 mergedMeta = nil

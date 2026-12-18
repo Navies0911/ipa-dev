@@ -300,6 +300,15 @@ final class LobeAPIClient: Sendable {
         }
     }
 
+    func getAgentConfig(agentId: String) async throws -> AgentItem? {
+        let raw = try await trpc.queryRaw(
+            "agent.getAgentConfigById",
+            input: .object(["agentId": .string(agentId)])
+        )
+        if raw == .null { return nil }
+        return try trpc.decode(raw, as: AgentItem.self, procedure: "agent.getAgentConfigById")
+    }
+
     func createAgent(
         title: String,
         description: String,

@@ -1,5 +1,53 @@
 import Foundation
 
+enum ReasoningEffort: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case auto
+    case none
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动（默认）"
+        case .none: return "关闭思考"
+        case .low: return "轻度思考"
+        case .medium: return "标准思考"
+        case .high: return "深度思考"
+        case .xhigh: return "超深思考"
+        case .max: return "极致思考"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "自动"
+        case .none: return "关闭"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        case .xhigh: return "超高"
+        case .max: return "极致"
+        }
+    }
+
+    var desc: String {
+        switch self {
+        case .auto: return "由模型自动决定推理深度"
+        case .none: return "极速直出，不展开推理链"
+        case .low: return "快速响应，轻量推理"
+        case .medium: return "速度与推理质量均衡"
+        case .high: return "复杂任务推荐，深入分析"
+        case .xhigh: return "极难推理与长链路规划"
+        case .max: return "最高推理预算，耗时更长"
+        }
+    }
+}
+
 struct ModelAbilities: Codable, Hashable, Sendable {
     var vision: Bool
     var functionCall: Bool
@@ -50,6 +98,60 @@ struct ModelItem: Codable, Hashable, Sendable, Identifiable {
             }
         }
         return base
+    }
+
+    /// Exact Magpie direct flagship reasoning levels (smart-routing groups return empty).
+    var supportedReasoningEfforts: [ReasoningEffort] {
+        switch id.lowercased() {
+        case "group/claude-opus-5-5",
+             "group/claude-fable-5-2",
+             "group/gpt-6.2-sol",
+             "group/gpt-6.3-astra":
+            return [.auto, .low, .medium, .high, .xhigh, .max]
+        case "group/gemini-4-neon":
+            return [.auto, .low, .medium, .high, .xhigh]
+        case "group/deepseek-flash":
+            return [.auto, .none, .low, .high, .max]
+        default:
+            return []
+        }
+    }
+
+    var isDirectFlagship: Bool {
+        !supportedReasoningEfforts.isEmpty
+    }
+
+    var isSmartRoutingGroup: Bool {
+        let lower = id.lowercased()
+        guard lower.hasPrefix("group/") else { return false }
+        if isDirectFlagship { return false }
+        let keywords = ["auto", "balanced", "fast", "high-quality", "engineering"]
+        return keywords.contains(where: { lower.contains($0) })
+    }
+
+    var friendlyLabel: String {
+        switch id.lowercased() {
+        case "group/deepseek-flash": return "DeepSeek V4.1 Flash"
+        case "group/gemini-4-neon": return "Gemini 4 Neon"
+        case "group/claude-opus-5-5": return "Claude Opus 5.5"
+        case "group/claude-fable-5-2": return "Claude Fable 5.2"
+        case "group/gpt-6.2-sol": return "GPT-6.2 Sol"
+        case "group/gpt-6.3-astra": return "GPT-6.3 Astra"
+        case "group/balanced-accurate": return "均衡精准"
+        case "group/fast-cheap": return "极速轻量"
+        case "group/high-quality": return "旗舰高质"
+        case "group/engineering": return "工程代码"
+        default: return shortLabel
+        }
+    }
+
+    func normalizedReasoningEffort(_ raw: String?) -> ReasoningEffort {
+        let levels = supportedReasoningEfforts
+        guard !levels.isEmpty else { return .auto }
+        if let raw, let parsed = ReasoningEffort(rawValue: raw), levels.contains(parsed) {
+            return parsed
+        }
+        return .auto
     }
 
     init(
@@ -110,21 +212,20 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
     var model: String?
     var provider: String?
     var systemRole: String?
+    var params: JSONValue?
+    var chatConfig: JSONValue?
     var virtual: Bool
     var pinned: Bool
     var updatedAt: Date?
 
     var displayTitle: String {
-        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+        if slug == "inbox" {
+            return ""
+        }
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t != "Lobe AI" {
             return t
         }
-        if slug == "inbox" {
-            return "默认助手"
-        }
-        if let s = slug?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            return s
-        }
-        return "助手"
+        return ""
     }
 
     init(
@@ -136,6 +237,8 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
         model: String? = nil,
         provider: String? = nil,
         systemRole: String? = nil,
+        params: JSONValue? = nil,
+        chatConfig: JSONValue? = nil,
         virtual: Bool = false,
         pinned: Bool = false,
         updatedAt: Date? = nil
@@ -148,6 +251,8 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
         self.model = model
         self.provider = provider
         self.systemRole = systemRole
+        self.params = params
+        self.chatConfig = chatConfig
         self.virtual = virtual
         self.pinned = pinned
         self.updatedAt = updatedAt
@@ -155,7 +260,7 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, slug, title, description, avatar, model, provider
-        case systemRole, virtual, pinned, updatedAt
+        case systemRole, params, chatConfig, virtual, pinned, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -168,6 +273,8 @@ struct AgentItem: Codable, Hashable, Sendable, Identifiable {
         self.model = try container.decodeIfPresent(String.self, forKey: .model)
         self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
         self.systemRole = try container.decodeIfPresent(String.self, forKey: .systemRole)
+        self.params = try? container.decodeIfPresent(JSONValue.self, forKey: .params)
+        self.chatConfig = try? container.decodeIfPresent(JSONValue.self, forKey: .chatConfig)
         self.virtual = try container.decodeIfPresent(Bool.self, forKey: .virtual) ?? false
         self.pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -194,15 +301,28 @@ struct TopicMetadata: Codable, Hashable, Sendable {
     var runningOperation: RunningOperationMeta?
     var lastSettledOperationId: String?
     var deviceId: String?
+    var boundDeviceId: String?
+
+    var effectiveDeviceId: String? {
+        if let b = boundDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            return b
+        }
+        if let d = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+            return d
+        }
+        return nil
+    }
 
     init(
         runningOperation: RunningOperationMeta? = nil,
         lastSettledOperationId: String? = nil,
-        deviceId: String? = nil
+        deviceId: String? = nil,
+        boundDeviceId: String? = nil
     ) {
         self.runningOperation = runningOperation
         self.lastSettledOperationId = lastSettledOperationId
         self.deviceId = deviceId
+        self.boundDeviceId = boundDeviceId
     }
 }
 

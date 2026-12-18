@@ -60,11 +60,7 @@ struct ComposerView: View {
                 .padding(.horizontal, 12)
             }
 
-            if appState.isActiveTopicBoundToOfflineDevice {
-                offlineReadOnlyBar
-            } else {
-                opaqueDualTierComposer
-            }
+            opaqueDualTierComposer
         }
         .padding(.top, 6)
         .padding(.bottom, isInputFocused ? 8 : 10)
@@ -103,48 +99,6 @@ struct ComposerView: View {
                 dictation.stop()
             }
         }
-    }
-
-    // MARK: - Offline Read-Only Bar
-    private var offlineReadOnlyBar: some View {
-        let deviceName = appState.activeTopicDevice?.displayName ?? "目标设备"
-        return VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .stroke(theme.textMuted, lineWidth: 1.5)
-                    .frame(width: 8, height: 8)
-                Text("\(deviceName) 已离线 · 只读历史记录")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
-            }
-            HStack(spacing: 8) {
-                Button {
-                    appState.openWorkspace(for: appState.activeTopicDevice?.deviceId, tab: .status)
-                } label: {
-                    Text("查看重连指南")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(theme.textPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .ocSurfaceButton(cornerRadius: 10)
-                }
-                .buttonStyle(OCTactileButtonStyle())
-
-                Button {
-                    appState.continueInCloudFromOfflineTopic()
-                } label: {
-                    Text("在云端继续新对话")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(theme.accentPrimaryFg)
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .background(theme.accentPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(OCTactileButtonStyle())
-            }
-        }
-        .padding(14)
-        .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .padding(.horizontal, 12)
     }
 
     // MARK: - Opaque Dual-Tier Floating Composer
@@ -324,10 +278,10 @@ struct ComposerView: View {
                 .fixedSize()
             modelPickerButton
                 .layoutPriority(0)
-            toolsButton
-                .fixedSize()
-            visualModeButton
-                .fixedSize()
+            if let model = appState.activeModel, model.isDirectFlagship {
+                reasoningEffortButton(for: model)
+                    .fixedSize()
+            }
             if hasText && !isRunning {
                 polishButton
                     .fixedSize()
@@ -411,7 +365,7 @@ struct ComposerView: View {
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(theme.accentPrimary)
                     }
-                    Text(model.shortLabel)
+                    Text(model.friendlyLabel)
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -428,42 +382,35 @@ struct ComposerView: View {
         .accessibilityLabel(isLoading ? "正在加载模型" : (isMissing ? "重新加载模型" : "切换模型"))
     }
 
-    private var visualModeButton: some View {
-        let enabled = appState.isVisualModeEnabled
-        return Button {
-            appState.isVisualModeEnabled.toggle()
-            appState.hapticSelectionNonce &+= 1
-        } label: {
-            Image(systemName: "sparkles.rectangle.stack")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(enabled ? theme.accentPrimary : theme.textSecondary)
-                .frame(width: 34, height: 34)
-                .background(enabled ? theme.accentSoftBg : theme.bgTile, in: Circle())
-        }
-        .buttonStyle(OCTactileButtonStyle())
-        .accessibilityLabel(enabled ? "关闭可视化卡片模式" : "开启可视化卡片模式")
-    }
-
-    private var toolsButton: some View {
-        let count = appState.enabledToolBadgeCount
-        return Button {
-            appState.isToolsHubPresented = true
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "puzzlepiece.extension")
-                    .font(.system(size: 12.5))
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+    private func reasoningEffortButton(for model: ModelItem) -> some View {
+        let active = appState.activeReasoningEffort
+        let isCustom = active != .auto
+        return Menu {
+            ForEach(model.supportedReasoningEfforts) { level in
+                Button {
+                    Task { await appState.setReasoningEffort(level) }
+                } label: {
+                    if level == active {
+                        Label(level.label, systemImage: "checkmark")
+                    } else {
+                        Text(level.label)
+                    }
                 }
             }
-            .foregroundStyle(count > 0 ? theme.accentPrimary : theme.textSecondary)
-            .padding(.horizontal, count > 0 ? 9 : 8)
-            .frame(minWidth: 34, minHeight: 34)
-            .background(count > 0 ? theme.accentSoftBg : theme.bgTile, in: Capsule())
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "brain")
+                    .font(.system(size: 11, weight: .medium))
+                Text(active.shortLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isCustom ? theme.accentPrimary : theme.textSecondary)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 34)
+            .background(isCustom ? theme.accentSoftBg : theme.bgTile, in: Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("工具中心")
+        .accessibilityLabel("推理思考等级：\(active.label)")
     }
 
     private var polishButton: some View {

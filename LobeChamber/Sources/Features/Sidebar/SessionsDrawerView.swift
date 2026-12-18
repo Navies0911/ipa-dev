@@ -459,6 +459,7 @@ struct SessionsDrawerView: View {
                 } else {
                     ForEach(appState.devices) { device in
                         Button {
+                            guard device.online else { return }
                             appState.openWorkspace(for: device.deviceId)
                         } label: {
                             HStack(spacing: 8) {
@@ -479,88 +480,57 @@ struct SessionsDrawerView: View {
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
                                         .background(theme.statusCompletedBg, in: Capsule())
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(theme.textSeparator)
                                 } else {
-                                    Text(Formatters.relativeTime(device.lastSeen))
-                                        .font(.system(size: 11.5).monospacedDigit())
+                                    Text("离线")
+                                        .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(theme.textMuted)
                                 }
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(theme.textSeparator)
                             }
                             .padding(.horizontal, 10)
                             .frame(minHeight: 40)
                             .contentShape(Rectangle())
+                            .opacity(device.online ? 1.0 : 0.45)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!device.online)
                     }
                 }
             }
         }
     }
 
-    // MARK: - Drawer Footer (Agent switcher + Tools Hub + Context/Memory)
+    // MARK: - Drawer Footer (Account + Context/Memory)
     private var drawerFooter: some View {
-        HStack(spacing: 6) {
-            if appState.agents.isEmpty {
+        HStack(spacing: 8) {
+            if let user = appState.currentUser {
                 Button {
-                    Task { await appState.refreshWorkspaceData(silent: false) }
+                    appState.isSettingsPresented = true
                 } label: {
-                    HStack(spacing: 6) {
-                        if appState.isRefreshing {
-                            ProgressView().scaleEffect(0.65).frame(width: 14, height: 14)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 12))
-                        }
-                        Text(appState.isRefreshing ? "加载助手…" : "重载助手")
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(theme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 38)
-                    .ocSurfaceButton(cornerRadius: 12)
-                }
-                .buttonStyle(OCTactileButtonStyle())
-            } else {
-                Menu {
-                    ForEach(appState.agents) { agent in
-                        Button {
-                            appState.activeAgentId = agent.id
-                            appState.startNewChat()
-                        } label: {
-                            if appState.activeAgent?.id == agent.id {
-                                Label(agent.displayTitle, systemImage: "checkmark")
-                            } else {
-                                Text(agent.displayTitle)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "person.crop.circle")
-                            .font(.system(size: 15))
+                    HStack(spacing: 8) {
+                        let initial = String(user.displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+                        Text(initial.isEmpty ? "U" : initial)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.accentPrimary)
+                            .frame(width: 26, height: 26)
+                            .background(theme.accentPrimary.opacity(theme.isDark ? 0.16 : 0.10), in: Circle())
+                        Text(user.email ?? user.displayName)
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
-                        Text(appState.activeAgent?.displayTitle ?? "助手")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10))
-                            .foregroundStyle(theme.textMuted)
                     }
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 38)
-                    .ocSurfaceButton(cornerRadius: 12)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("账号设置")
             }
 
             Spacer(minLength: 4)
 
-            footerShortcut(icon: "puzzlepiece.extension", label: "工具", badge: appState.totalConnectorToolCount) {
-                appState.isToolsHubPresented = true
-            }
             footerShortcut(icon: "books.vertical", label: "知识与记忆", badge: 0) {
                 appState.isContextSheetPresented = true
             }

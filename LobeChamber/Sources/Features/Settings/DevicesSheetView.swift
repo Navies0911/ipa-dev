@@ -104,8 +104,9 @@ struct DevicesSheetView: View {
     }
 
     private func deviceRow(_ device: DeviceItem) -> some View {
-        let running = appState.deviceRunningCounts[device.deviceId] ?? 0
+        let running = device.online ? (appState.deviceRunningCounts[device.deviceId] ?? 0) : 0
         return Button {
+            guard device.online else { return }
             dismiss()
             appState.isSettingsPresented = false
             appState.openWorkspace(for: device.deviceId)
@@ -119,7 +120,7 @@ struct DevicesSheetView: View {
                     HStack(spacing: 6) {
                         Text(device.displayName)
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(theme.textPrimary)
+                            .foregroundStyle(device.online ? theme.textPrimary : theme.textMuted)
                         Circle()
                             .fill(device.online ? theme.statusCompleted : theme.textSeparator)
                             .frame(width: 7, height: 7)
@@ -138,13 +139,17 @@ struct DevicesSheetView: View {
                     .foregroundStyle(theme.textMuted)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.textMuted)
+                if device.online {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textMuted)
+                }
             }
             .contentShape(Rectangle())
+            .opacity(device.online ? 1.0 : 0.48)
         }
         .buttonStyle(.plain)
+        .disabled(!device.online)
     }
 
     private func platformIcon(_ platform: String?) -> String {

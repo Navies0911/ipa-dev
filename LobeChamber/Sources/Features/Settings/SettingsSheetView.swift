@@ -62,15 +62,12 @@ struct SettingsSheetView: View {
                 await refreshStorageSizes()
             }
             .confirmationDialog("确认退出登录？", isPresented: $isSignOutConfirmPresented, titleVisibility: .visible) {
-                Button("退出并保留本地缓存", role: .destructive) {
-                    Task { await appState.signOut(clearLocalCache: false) }
-                }
-                Button("退出并清除本地缓存", role: .destructive) {
+                Button("退出登录", role: .destructive) {
                     Task { await appState.signOut(clearLocalCache: true) }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("退出后可切换其他 LobeHub 服务器重新登录。")
+                Text("为保护账号数据隔离，退出时将自动清除本机缓存的会话与文件预览。")
             }
         }
     }
@@ -229,7 +226,7 @@ struct SettingsSheetView: View {
             )) {
                 Text("跟随助手默认").tag("")
                 ForEach(chatModels, id: \.self) { model in
-                    Text("\(model.shortLabel)（\(model.providerId)）").tag(modelTag(for: model))
+                    Text("\(model.friendlyLabel)（\(model.providerId)）").tag(modelTag(for: model))
                 }
             }
 
@@ -245,7 +242,7 @@ struct SettingsSheetView: View {
             )) {
                 Text("自动选择（推荐）").tag("")
                 ForEach(chatModels, id: \.self) { model in
-                    Text("\(model.shortLabel)（\(model.providerId)）").tag(modelTag(for: model))
+                    Text("\(model.friendlyLabel)（\(model.providerId)）").tag(modelTag(for: model))
                 }
             }
 

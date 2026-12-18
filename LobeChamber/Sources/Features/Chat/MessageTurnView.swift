@@ -1,6 +1,38 @@
 import SwiftUI
 import UIKit
 
+/// Equatable wrapper that isolates unchanged message rows from parent re-evaluations while streaming.
+struct MessageTurnRow: View, Equatable {
+    let appState: AppState
+    let turn: NormalizedTurn
+    let isHighlighted: Bool
+    let isEditing: Bool
+    let isChatRunning: Bool
+    let codeFontSize: CGFloat
+    let serverBaseURL: String
+    let loadingFileIds: Set<String>
+    let onRequestDelete: (NormalizedTurn) -> Void
+
+    static func == (lhs: MessageTurnRow, rhs: MessageTurnRow) -> Bool {
+        lhs.turn == rhs.turn
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.isEditing == rhs.isEditing
+            && lhs.isChatRunning == rhs.isChatRunning
+            && lhs.codeFontSize == rhs.codeFontSize
+            && lhs.serverBaseURL == rhs.serverBaseURL
+            && lhs.loadingFileIds == rhs.loadingFileIds
+    }
+
+    var body: some View {
+        MessageTurnView(
+            appState: appState,
+            turn: turn,
+            isHighlighted: isHighlighted,
+            onRequestDelete: onRequestDelete
+        )
+    }
+}
+
 struct MessageTurnView: View {
     @Bindable var appState: AppState
     let turn: NormalizedTurn
@@ -264,6 +296,7 @@ struct MessageTurnView: View {
                     imageLoader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
                     serverBaseURL: appState.currentServerURL
                 )
+                .equatable()
             }
 
             if !allImages.isEmpty {

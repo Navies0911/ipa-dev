@@ -50,21 +50,13 @@ struct ContextUsageSheet: View {
                         }
                     } label: {
                         LabeledContent("执行位置") {
-                            Text(appState.activeTopicDevice?.displayName ?? "云端 · LobeHub")
+                            Text(appState.activeTopicDevice?.displayName ?? "云端")
                                 .foregroundStyle(theme.textSecondary)
                         }
                     }
-                    Button {
-                        dismiss()
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(320))
-                            appState.isToolsHubPresented = true
-                        }
-                    } label: {
-                        LabeledContent("已启用工具") {
-                            Text("\(appState.enabledToolBadgeCount) 已固定 · \(appState.totalConnectorToolCount) 可用")
-                                .foregroundStyle(theme.textSecondary)
-                        }
+                    LabeledContent("工具路由") {
+                        Text("自动路由（\(appState.totalConnectorToolCount) 项可用）")
+                            .foregroundStyle(theme.textSecondary)
                     }
                     Button {
                         dismiss()

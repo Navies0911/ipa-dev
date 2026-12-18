@@ -15,11 +15,11 @@ struct CapabilityLimitsSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     statusHeader
                     capabilityCard(
-                        title: "云端 · LobeHub",
+                        title: "云端",
                         isActive: device == nil,
                         supported: [
                             "随时随地发起对话与多话题并发",
-                            "云端 MCP 连接器与联网检索",
+                            "云端工具与联网检索自动按需路由",
                             "知识库、长期记忆与文件上传预览",
                             "HTML / SVG / Mermaid / LaTeX 可视化渲染"
                         ],
@@ -35,7 +35,7 @@ struct CapabilityLimitsSheet: View {
                             isActive: true,
                             supported: device.online
                                 ? ["实时监看与派发本地 Agent 任务", "浏览项目文件与查看 Git Diff", "交互式终端与端口隧道"]
-                                : ["查看已缓存的历史对话记录"],
+                                : ["当前离线，离线设备会话暂不可查看"],
                             limited: device.online
                                 ? ["设备休眠或断网后将切换为离线只读"]
                                 : ["当前离线，无法发送新消息或执行远程命令", "请启动 LobeHub Desktop 或 @lobehub/cli"]

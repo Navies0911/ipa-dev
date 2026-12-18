@@ -77,10 +77,7 @@ extension AppState {
         let fileIds = readyAttachmentIds()
         let attachmentsSnapshot = pendingAttachments
         let hints = oneShotToolHints
-        let useVisualMode = isVisualModeEnabled
-        let finalPrompt = (useVisualMode && !raw.isEmpty)
-            ? "\(raw)\n\n\(AutoToolRouter.visualModeSystemHint)"
-            : raw
+        let finalPrompt = raw
 
         composerText = ""
         pendingAttachments = []
@@ -329,11 +326,11 @@ extension AppState {
         let isNewTopic = (topicId == nil)
         var currentKey = topicId ?? "draft-\(UUID().uuidString)"
         let placeholder = isNewTopic ? TopicNaming.placeholderTitle(from: visiblePrompt) : nil
-        let targetDeviceId = overrideDeviceId ?? (isNewTopic ? selectedDeviceId : activeTopic?.metadata?.deviceId)
+        let targetDeviceId = overrideDeviceId ?? (isNewTopic ? selectedDeviceId : activeTopic?.metadata?.effectiveDeviceId)
         let targetProjectId = overrideProjectId ?? (isNewTopic ? selectedProjectId : activeTopic?.projectId)
         let targetDirId = targetProjectId.flatMap { workingDirsByProject[$0]?.first?.id }
 
-        let pinned = settings.pinnedToolIds + toolHints.compactMap { hint -> String? in
+        let hintIds = toolHints.compactMap { hint -> String? in
             connectors.first(where: {
                 $0.identifier.lowercased().contains(hint.lowercased()) || $0.name.lowercased().contains(hint.lowercased())
             })?.identifier
@@ -341,9 +338,9 @@ extension AppState {
         let resolvedTools = AutoToolRouter.resolveToolIds(
             prompt: visiblePrompt,
             hasFiles: !fileIds.isEmpty,
-            pinnedToolIds: pinned,
+            pinnedToolIds: hintIds,
             connectors: connectors,
-            autoEnabled: settings.autoToolsEnabled
+            autoEnabled: true
         )
 
         if steer, let tid = topicId {
@@ -391,9 +388,35 @@ extension AppState {
         )
 
         let taskKey = currentKey
+        let syncModelId = activeModel?.id
+        let syncProviderId = activeModel?.providerId
+        let syncEffort = activeReasoningEffort
         let task = Task { [weak self] in
             guard let self else { return }
             do {
+                if let agObj = self.agents.first(where: { $0.id == agentId }) {
+                    let curEnabled: Bool = {
+                        if case .object(let cfg) = agObj.chatConfig { return cfg["enableReasoningEffort"]?.boolValue ?? false }
+                        return false
+                    }()
+                    let curVal: String? = {
+                        if case .object(let p) = agObj.params { return p["reasoning_effort"]?.stringValue }
+                        return nil
+                    }()
+                    let desiredEnabled = (self.activeModel?.isDirectFlagship ?? false) && syncEffort != .auto
+                    let needsSync = agObj.chatConfig == nil
+                        || curEnabled != desiredEnabled
+                        || (desiredEnabled && curVal != syncEffort.rawValue)
+                    if needsSync {
+                        await self.syncAgentModelAndEffort(
+                            agentId: agentId,
+                            modelId: syncModelId,
+                            providerId: syncProviderId,
+                            effort: syncEffort,
+                            updateModel: false
+                        )
+                    }
+                }
                 let response = try await self.api.execAgent(request)
                 let resolvedTopicId = response.topicId
                 let opId = response.operationId
@@ -440,7 +463,8 @@ extension AppState {
                         updatedAt: Date(),
                         metadata: TopicMetadata(
                             runningOperation: RunningOperationMeta(operationId: opId, status: "running", assistantMessageId: response.assistantMessageId),
-                            deviceId: targetDeviceId
+                            deviceId: targetDeviceId,
+                            boundDeviceId: targetDeviceId
                         )
                     )
                     if !self.topics.contains(where: { $0.id == resolvedTopicId }) {
@@ -535,7 +559,7 @@ extension AppState {
             model: topic?.model,
             assistantMessageId: topic?.metadata?.runningOperation?.assistantMessageId,
             status: topic?.status == .waitingForHuman ? .waitingForHuman : .connecting,
-            deviceId: topic?.metadata?.deviceId,
+            deviceId: topic?.metadata?.effectiveDeviceId,
             projectId: topic?.projectId,
             startedAt: topic?.updatedAt ?? Date()
         )
@@ -545,7 +569,8 @@ extension AppState {
 
     func reconcileRemoteRunningTopics(_ list: [TopicItem]) {
         for topic in list {
-            guard topic.status == .running || topic.status == .waitingForHuman,
+            guard isTopicVisible(topic),
+                  topic.status == .running || topic.status == .waitingForHuman,
                   let opId = topic.metadata?.runningOperation?.operationId,
                   !opId.isEmpty,
                   liveRuns[topic.id] == nil else { continue }
@@ -581,10 +606,42 @@ extension AppState {
                 self.handleStreamEvent(event, topicId: topicId, operationId: operationId)
             }
             guard let self else { return }
+            self.flushStreamBuffers(for: topicId)
             self.streamClients.removeValue(forKey: topicId)
             self.streamTasks.removeValue(forKey: topicId)
             self.updateClockState()
         }
+    }
+
+    private func scheduleStreamFlush(for topicId: String) {
+        if streamFlushTasks[topicId] != nil { return }
+        streamFlushTasks[topicId] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, let self else { return }
+            self.flushStreamBuffers(for: topicId)
+        }
+    }
+
+    private func flushStreamBuffers(for topicId: String) {
+        streamFlushTasks.removeValue(forKey: topicId)?.cancel()
+        let pendingText = pendingStreamText.removeValue(forKey: topicId)
+        let pendingReason = pendingStreamReasoning.removeValue(forKey: topicId)
+        guard pendingText != nil || pendingReason != nil else { return }
+        guard var run = liveRuns[topicId] else { return }
+        run.status = .running
+        if let pt = pendingText {
+            run.streamingText = pt.replace ? pt.text : (run.streamingText + pt.text)
+        }
+        if let pr = pendingReason {
+            run.streamingReasoning = pr.replace ? pr.text : (run.streamingReasoning + pr.text)
+        }
+        liveRuns[topicId] = run
+    }
+
+    private func clearStreamBuffers(for topicId: String) {
+        streamFlushTasks.removeValue(forKey: topicId)?.cancel()
+        pendingStreamText.removeValue(forKey: topicId)
+        pendingStreamReasoning.removeValue(forKey: topicId)
     }
 
     private func handleStreamEvent(_ event: GatewayStreamEvent, topicId: String, operationId: String) {
@@ -595,18 +652,27 @@ extension AppState {
                 liveRuns[topicId] = run
             }
         case .text(let chunk, let replace):
-            if var run = liveRuns[topicId] {
-                run.status = .running
-                run.streamingText = replace ? chunk : (run.streamingText + chunk)
-                liveRuns[topicId] = run
+            if replace {
+                pendingStreamText[topicId] = PendingStreamChunk(text: chunk, replace: true)
+            } else if var existing = pendingStreamText[topicId] {
+                existing.text += chunk
+                pendingStreamText[topicId] = existing
+            } else {
+                pendingStreamText[topicId] = PendingStreamChunk(text: chunk, replace: false)
             }
+            scheduleStreamFlush(for: topicId)
         case .reasoning(let chunk, let replace):
-            if var run = liveRuns[topicId] {
-                run.status = .running
-                run.streamingReasoning = replace ? chunk : (run.streamingReasoning + chunk)
-                liveRuns[topicId] = run
+            if replace {
+                pendingStreamReasoning[topicId] = PendingStreamChunk(text: chunk, replace: true)
+            } else if var existing = pendingStreamReasoning[topicId] {
+                existing.text += chunk
+                pendingStreamReasoning[topicId] = existing
+            } else {
+                pendingStreamReasoning[topicId] = PendingStreamChunk(text: chunk, replace: false)
             }
+            scheduleStreamFlush(for: topicId)
         case .toolUpdate(let tool):
+            flushStreamBuffers(for: topicId)
             if var run = liveRuns[topicId] {
                 run.status = .running
                 if let idx = run.activeTools.firstIndex(where: { $0.id == tool.id }) {
@@ -617,13 +683,16 @@ extension AppState {
                 liveRuns[topicId] = run
             }
         case .step(let count):
+            flushStreamBuffers(for: topicId)
             if var run = liveRuns[topicId] {
                 run.stepCount = count
                 liveRuns[topicId] = run
             }
         case .syncNeeded:
+            flushStreamBuffers(for: topicId)
             Task { await loadMessages(forTopicId: topicId, forceRemote: true) }
         case .needsHumanInput:
+            flushStreamBuffers(for: topicId)
             let wasAlreadyWaiting = liveRuns[topicId]?.status == .waitingForHuman
             if var run = liveRuns[topicId] {
                 run.status = .waitingForHuman
@@ -642,6 +711,7 @@ extension AppState {
             }
             updateClockState()
         case .completed(let reason):
+            flushStreamBuffers(for: topicId)
             let isInterrupted = reason.lowercased().contains("interrupt") || reason.lowercased().contains("cancel")
             let isViewing = (activeTopicId == topicId && isSceneActive)
             if var run = liveRuns[topicId] {
@@ -710,6 +780,7 @@ extension AppState {
                 }
             }
         case .failed(let message):
+            flushStreamBuffers(for: topicId)
             pendingBranchParentIds.removeValue(forKey: topicId)
             if var run = liveRuns[topicId] {
                 run.status = .error
@@ -728,6 +799,7 @@ extension AppState {
             scheduleLocalNotification(title: "任务执行失败", body: "「\(title)」：\(message)", topicId: topicId)
             updateClockState()
         case .unauthorized:
+            clearStreamBuffers(for: topicId)
             handleUnauthorized(APIError.unauthorized("Gateway unauthorized"))
         }
     }
@@ -745,6 +817,7 @@ extension AppState {
         }
 
         let opId = liveRuns[key]?.operationId ?? topics.first(where: { $0.id == key })?.metadata?.runningOperation?.operationId
+        clearStreamBuffers(for: key)
         streamTasks[key]?.cancel()
         streamTasks.removeValue(forKey: key)
         if let client = streamClients.removeValue(forKey: key) {
@@ -768,6 +841,10 @@ extension AppState {
     }
 
     func stopAllLiveRuns() {
+        for (_, task) in streamFlushTasks { task.cancel() }
+        streamFlushTasks.removeAll()
+        pendingStreamText.removeAll()
+        pendingStreamReasoning.removeAll()
         for (_, task) in execTasks { task.cancel() }
         execTasks.removeAll()
         for (_, task) in streamTasks { task.cancel() }

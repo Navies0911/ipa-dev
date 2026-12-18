@@ -2,9 +2,68 @@ import Foundation
 import Markdown
 import SwiftUI
 
+/// Bounded in-memory cache for parsed Markdown segments and AST documents of completed messages.
+/// Prevents repeated synchronous regex + `swift-markdown` parsing while scrolling or streaming.
+@MainActor
+final class MarkdownRenderCache {
+    static let shared = MarkdownRenderCache()
+
+    final class SegmentsBox: NSObject {
+        let segments: [MarkdownSegment]
+        init(_ segments: [MarkdownSegment]) { self.segments = segments }
+    }
+
+    final class DocumentBox: NSObject {
+        let document: Markdown.Document
+        let mathTokens: [String: String]
+        init(document: Markdown.Document, mathTokens: [String: String]) {
+            self.document = document
+            self.mathTokens = mathTokens
+        }
+    }
+
+    private let segmentsCache: NSCache<NSString, SegmentsBox> = {
+        let c = NSCache<NSString, SegmentsBox>()
+        c.countLimit = 180
+        return c
+    }()
+
+    private let documentCache: NSCache<NSString, DocumentBox> = {
+        let c = NSCache<NSString, DocumentBox>()
+        c.countLimit = 240
+        return c
+    }()
+
+    func segments(for content: String) -> [MarkdownSegment] {
+        let key = content as NSString
+        if let hit = segmentsCache.object(forKey: key) {
+            return hit.segments
+        }
+        let parsed = MarkdownSegmenter.split(content, isStreaming: false)
+        segmentsCache.setObject(SegmentsBox(parsed), forKey: key)
+        return parsed
+    }
+
+    func document(for trimmed: String) -> (document: Markdown.Document, mathTokens: [String: String]) {
+        let key = trimmed as NSString
+        if let hit = documentCache.object(forKey: key) {
+            return (hit.document, hit.mathTokens)
+        }
+        let prepared = ProsePreprocessor.prepare(trimmed)
+        let doc = Markdown.Document(parsing: prepared.markdown)
+        documentCache.setObject(DocumentBox(document: doc, mathTokens: prepared.mathTokens), forKey: key)
+        return (doc, prepared.mathTokens)
+    }
+
+    func removeAll() {
+        segmentsCache.removeAllObjects()
+        documentCache.removeAllObjects()
+    }
+}
+
 /// Flat editorial Markdown renderer backed by `MarkdownSegmenter` + `swift-markdown` (`0.9.0`).
 /// `import Markdown` is strictly isolated to this file and all AST/SwiftUI overlapping symbols are qualified.
-struct MarkdownRenderer: View {
+struct MarkdownRenderer: View, Equatable {
     @Environment(\.appTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var scaledBodySize: CGFloat = 16
 
@@ -16,6 +75,13 @@ struct MarkdownRenderer: View {
     var onPreviewImage: ((URL, String?) -> Void)? = nil
     var imageLoader: (@Sendable (String) async throws -> Data)? = nil
     var serverBaseURL: String? = nil
+
+    static func == (lhs: MarkdownRenderer, rhs: MarkdownRenderer) -> Bool {
+        lhs.content == rhs.content
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.codeFontSize == rhs.codeFontSize
+            && lhs.serverBaseURL == rhs.serverBaseURL
+    }
 
     init(
         content: String,
@@ -42,7 +108,9 @@ struct MarkdownRenderer: View {
     }
 
     var body: some View {
-        let segments = MarkdownSegmenter.split(content, isStreaming: isStreaming)
+        let segments = isStreaming
+            ? MarkdownSegmenter.split(content, isStreaming: true)
+            : MarkdownRenderCache.shared.segments(for: content)
 
         VStack(alignment: .leading, spacing: OCSpacing.md) {
             ForEach(segments) { segment in
@@ -58,6 +126,7 @@ struct MarkdownRenderer: View {
         case .markdown(_, let text):
             MarkdownDocumentView(
                 source: text,
+                isStreaming: isStreaming,
                 theme: theme,
                 bodyFontSize: bodyFontSize,
                 codeFontSize: codeFontSize,
@@ -67,6 +136,7 @@ struct MarkdownRenderer: View {
                 imageLoader: imageLoader,
                 serverBaseURL: serverBaseURL
             )
+            .equatable()
 
         case .codeBlock(_, let language, let code, _):
             CodeBlockView(
@@ -98,8 +168,9 @@ struct MarkdownRenderer: View {
 
 // MARK: - AST Block Rendering
 
-private struct MarkdownDocumentView: View {
+private struct MarkdownDocumentView: View, Equatable {
     let source: String
+    let isStreaming: Bool
     let theme: AppTheme
     let bodyFontSize: CGFloat
     let codeFontSize: CGFloat
@@ -109,15 +180,29 @@ private struct MarkdownDocumentView: View {
     let imageLoader: (@Sendable (String) async throws -> Data)?
     let serverBaseURL: String?
 
+    static func == (lhs: MarkdownDocumentView, rhs: MarkdownDocumentView) -> Bool {
+        lhs.source == rhs.source
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.theme == rhs.theme
+            && lhs.bodyFontSize == rhs.bodyFontSize
+            && lhs.codeFontSize == rhs.codeFontSize
+            && lhs.serverBaseURL == rhs.serverBaseURL
+    }
+
     var body: some View {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            let prepared = ProsePreprocessor.prepare(trimmed)
-            let document = Markdown.Document(parsing: prepared.markdown)
-            let blocks = Array(document.children)
+            let parsed: (document: Markdown.Document, mathTokens: [String: String]) = {
+                if isStreaming {
+                    let prepared = ProsePreprocessor.prepare(trimmed)
+                    return (Markdown.Document(parsing: prepared.markdown), prepared.mathTokens)
+                }
+                return MarkdownRenderCache.shared.document(for: trimmed)
+            }()
+            let blocks = Array(parsed.document.children)
             VStack(alignment: .leading, spacing: OCSpacing.md) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, node in
-                    renderBlock(node, depth: 0, textColor: theme.textPrimary, mathTokens: prepared.mathTokens)
+                    renderBlock(node, depth: 0, textColor: theme.textPrimary, mathTokens: parsed.mathTokens)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

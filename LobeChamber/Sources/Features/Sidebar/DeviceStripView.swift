@@ -54,9 +54,10 @@ struct DeviceStripView: View {
     }
 
     private func devicePill(_ device: DeviceItem) -> some View {
-        let isSelected = appState.selectedDeviceId == device.deviceId
-        let runningCount = appState.deviceRunningCounts[device.deviceId] ?? 0
+        let isSelected = device.online && appState.selectedDeviceId == device.deviceId
+        let runningCount = device.online ? (appState.deviceRunningCounts[device.deviceId] ?? 0) : 0
         return Button {
+            guard device.online else { return }
             appState.openWorkspace(for: device.deviceId)
         } label: {
             HStack(spacing: 6) {
@@ -65,10 +66,10 @@ struct DeviceStripView: View {
                     size: 6,
                     isHollow: !device.online
                 )
-                Text(device.displayName)
+                Text(device.online ? device.displayName : "\(device.displayName) · 离线")
                     .font(.system(size: 13, weight: isSelected ? .medium : .regular))
                     .lineLimit(1)
-                    .frame(maxWidth: 140, alignment: .leading)
+                    .frame(maxWidth: 160, alignment: .leading)
                 if runningCount > 0 {
                     Text("\(runningCount)")
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
@@ -94,8 +95,10 @@ struct DeviceStripView: View {
                     Capsule().fill(theme.bgTile)
                 }
             }
+            .opacity(device.online ? 1.0 : 0.48)
         }
         .buttonStyle(.plain)
+        .disabled(!device.online)
     }
 
     private var addDevicePill: some View {
