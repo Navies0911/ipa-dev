@@ -117,7 +117,12 @@ struct AuthService: Sendable {
         return user
     }
 
-    func signInEmail(serverURL: String, email: String, password: String) async throws -> AuthUser {
+    func signInEmail(
+        serverURL: String,
+        email: String,
+        password: String,
+        onRetry: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> AuthUser {
         let base = try normalizeServerURL(serverURL)
         guard let url = URL(string: "\(base)/api/auth/sign-in/email") else {
             throw APIError.invalidServerURL
@@ -132,11 +137,17 @@ struct AuthService: Sendable {
         request.httpShouldHandleCookies = false
         request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await perform(request, isIdempotent: false, label: "/api/auth/sign-in/email")
+        let (data, response) = try await perform(
+            request,
+            isIdempotent: false,
+            label: "/api/auth/sign-in/email",
+            onRetry: onRetry
+        )
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Invalid HTTP response")
         }
@@ -176,7 +187,13 @@ struct AuthService: Sendable {
         throw APIError.unauthorized("登录响应未包含有效的会话凭据，请重试或改用网页登录。")
     }
 
-    func signUpEmail(serverURL: String, email: String, password: String, name: String? = nil) async throws -> AuthUser {
+    func signUpEmail(
+        serverURL: String,
+        email: String,
+        password: String,
+        name: String? = nil,
+        onRetry: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> AuthUser {
         let base = try normalizeServerURL(serverURL)
         guard let url = URL(string: "\(base)/api/auth/sign-up/email") else {
             throw APIError.invalidServerURL
@@ -198,11 +215,17 @@ struct AuthService: Sendable {
         request.httpShouldHandleCookies = false
         request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await perform(request, isIdempotent: false, label: "/api/auth/sign-up/email")
+        let (data, response) = try await perform(
+            request,
+            isIdempotent: false,
+            label: "/api/auth/sign-up/email",
+            onRetry: onRetry
+        )
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Invalid HTTP response")
         }
@@ -281,7 +304,9 @@ struct AuthService: Sendable {
             request.httpMethod = "POST"
             request.httpShouldHandleCookies = false
             request.assumesHTTP3Capable = false
+            request.timeoutInterval = 12
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(base, forHTTPHeaderField: "Origin")
             request.httpBody = Data("{}".utf8)
             if let cookieHeader = await sessionStore.cookieHeader(for: url) {
                 request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
@@ -293,13 +318,19 @@ struct AuthService: Sendable {
 
     // MARK: - Helpers
 
-    private func perform(_ request: URLRequest, isIdempotent: Bool, label: String) async throws -> (Data, URLResponse) {
+    private func perform(
+        _ request: URLRequest,
+        isIdempotent: Bool,
+        label: String,
+        onRetry: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> (Data, URLResponse) {
         try await TRPCClient.performData(
             request,
             using: urlSession,
             isIdempotent: isIdempotent,
             category: "auth",
-            label: label
+            label: label,
+            onRetry: onRetry
         )
     }
 

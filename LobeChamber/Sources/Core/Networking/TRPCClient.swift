@@ -3,10 +3,12 @@ import Foundation
 final class TRPCClient: Sendable {
     let sessionStore: SessionStore
     let urlSession: URLSession
+    let wsSession: URLSession
 
-    private static let retryBaseDelaysSeconds: [Double] = [0.4, 1.0, 2.2]
+    static let handshakeRetryDelaysSeconds: [Double] = [0.15, 0.25, 0.35, 0.5, 0.65, 0.85, 1.1, 1.4, 1.8]
+    static let transientRetryDelaysSeconds: [Double] = [0.35, 0.8, 1.6]
 
-    init(sessionStore: SessionStore, urlSession: URLSession? = nil) {
+    init(sessionStore: SessionStore, urlSession: URLSession? = nil, wsSession: URLSession? = nil) {
         self.sessionStore = sessionStore
         if let urlSession {
             self.urlSession = urlSession
@@ -16,12 +18,31 @@ final class TRPCClient: Sendable {
             config.httpCookieAcceptPolicy = .never
             config.httpCookieStorage = nil
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.httpMaximumConnectionsPerHost = 2
-            config.waitsForConnectivity = true
+            // Coalesce tRPC/auth requests onto a single warm HTTP/2 TLS connection per host
+            // so concurrent refreshes avoid opening extra cold sockets on reset-prone links.
+            config.httpMaximumConnectionsPerHost = 1
+            // Surface transport/handshake errors immediately to our retry loop instead of
+            // silently stalling until timeoutIntervalForResource.
+            config.waitsForConnectivity = false
             config.timeoutIntervalForRequest = 30
-            config.timeoutIntervalForResource = 120
+            config.timeoutIntervalForResource = 90
             config.tlsMinimumSupportedProtocolVersion = .TLSv12
             self.urlSession = URLSession(configuration: config)
+        }
+        if let wsSession {
+            self.wsSession = wsSession
+        } else {
+            let wsConfig = URLSessionConfiguration.default
+            wsConfig.httpShouldSetCookies = false
+            wsConfig.httpCookieAcceptPolicy = .never
+            wsConfig.httpCookieStorage = nil
+            wsConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+            wsConfig.httpMaximumConnectionsPerHost = 6
+            wsConfig.waitsForConnectivity = false
+            wsConfig.timeoutIntervalForRequest = 30
+            wsConfig.timeoutIntervalForResource = 3600
+            wsConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+            self.wsSession = URLSession(configuration: wsConfig)
         }
     }
 
@@ -138,20 +159,42 @@ final class TRPCClient: Sendable {
         return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
     }
 
-    /// Returns true when a transport failure is safe and worthwhile to retry.
-    /// Non-idempotent requests (POST/PUT/etc.) only retry pre-connect / TLS handshake failures
-    /// where the request body could not have been delivered, preventing double-submission.
-    static func isRetryable(error: Error, isIdempotent: Bool) -> Bool {
+    /// Returns true when the failure occurred before any HTTP request bytes were sent
+    /// (TCP connect or TLS handshake abort), making retry safe even for POST mutations.
+    static func isHandshakeError(_ error: Error) -> Bool {
         guard !(error is CancellationError) else { return false }
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
         case .secureConnectionFailed, .cannotConnectToHost:
             return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns true when a transport failure is safe and worthwhile to retry.
+    /// Non-idempotent requests (POST/PUT/etc.) only retry pre-connect / TLS handshake failures
+    /// where the request body could not have been delivered, preventing double-submission.
+    static func isRetryable(error: Error, isIdempotent: Bool) -> Bool {
+        guard !(error is CancellationError) else { return false }
+        if isHandshakeError(error) { return true }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
         case .networkConnectionLost, .timedOut, .cannotFindHost, .dnsLookupFailed:
             return isIdempotent
         default:
             return false
         }
+    }
+
+    static func retryDelays(for error: Error, isIdempotent: Bool) -> [Double] {
+        if isHandshakeError(error) {
+            return handshakeRetryDelaysSeconds
+        }
+        if isRetryable(error: error, isIdempotent: isIdempotent) {
+            return transientRetryDelaysSeconds
+        }
+        return []
     }
 
     static func mapNetworkError(_ error: Error) -> APIError {
@@ -184,10 +227,11 @@ final class TRPCClient: Sendable {
         using urlSession: URLSession,
         isIdempotent: Bool,
         category: String = "net",
-        label: String = ""
+        label: String = "",
+        onRetry: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> (Data, URLResponse) {
-        let maxAttempts = retryBaseDelaysSeconds.count + 1
-        var attempt = 0
+        var handshakeAttempt = 0
+        var transientAttempt = 0
         let host = request.url?.host ?? "unknown"
         let tag = label.isEmpty ? (request.url?.path ?? "/") : label
 
@@ -202,19 +246,27 @@ final class TRPCClient: Sendable {
                     throw CancellationError()
                 }
                 let codeStr = (error as? URLError).map { String($0.code.rawValue) } ?? "other"
-                let canRetry = attempt < retryBaseDelaysSeconds.count
-                    && isRetryable(error: error, isIdempotent: isIdempotent)
+                let isHandshake = isHandshakeError(error)
+                let delays = retryDelays(for: error, isIdempotent: isIdempotent)
+                let currentAttempt = isHandshake ? handshakeAttempt : transientAttempt
+                let canRetry = currentAttempt < delays.count
+                let maxAttempts = delays.count + 1
                 await DiagnosticsLogger.shared.log(
                     category,
-                    "\(tag) transport error (code \(codeStr), attempt \(attempt + 1)/\(maxAttempts), retry=\(canRetry)) host=\(host)"
+                    "\(tag) transport error (code \(codeStr), attempt \(currentAttempt + 1)/\(maxAttempts), retry=\(canRetry)) host=\(host)"
                 )
                 guard canRetry else {
                     throw mapNetworkError(error)
                 }
-                let baseDelay = retryBaseDelaysSeconds[attempt]
+                let baseDelay = delays[currentAttempt]
                 let jitter = Double.random(in: 0...(baseDelay * 0.25))
                 let delayNs = UInt64((baseDelay + jitter) * 1_000_000_000)
-                attempt += 1
+                if isHandshake {
+                    handshakeAttempt += 1
+                } else {
+                    transientAttempt += 1
+                }
+                onRetry?(currentAttempt + 1, delays.count)
                 try await Task.sleep(nanoseconds: delayNs)
             }
         }

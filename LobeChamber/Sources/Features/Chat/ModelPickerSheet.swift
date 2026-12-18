@@ -267,10 +267,8 @@ struct ModelPickerSheet: View {
 
     private func modelRow(_ model: ModelItem, isSelected: Bool) -> some View {
         Button {
-            Task {
-                await appState.selectModel(model)
-                dismiss()
-            }
+            appState.selectModel(model)
+            dismiss()
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {

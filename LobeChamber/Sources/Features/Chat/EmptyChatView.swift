@@ -111,7 +111,7 @@ struct EmptyChatView: View {
                     .frame(maxWidth: 540)
                     .frame(maxWidth: .infinity)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .scrollDismissesKeyboard(.immediately)
 
                 targetPickersRow
                     .padding(.top, 4)

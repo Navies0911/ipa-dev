@@ -55,6 +55,11 @@ struct EditingMessageState: Equatable {
     let parentId: String?
 }
 
+struct ModelRef: Equatable, Hashable, Sendable {
+    let model: String
+    let provider: String
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -170,6 +175,19 @@ final class AppState {
     var cancelledDraftKeys: Set<String> = []
     var titleVersions: [String: Int] = [:]
     var protectedTitleUntil: [String: (title: String, until: Date)] = [:]
+    var selectedModelOverrideByTopic: [String: ModelRef] = [:]
+    @ObservationIgnored var confirmedTopicModels: [String: ModelRef] = [:]
+    @ObservationIgnored var confirmedAgentModels: [String: ModelRef] = [:]
+    @ObservationIgnored var protectedTopicModelUntil: [String: (ref: ModelRef, until: Date)] = [:]
+    @ObservationIgnored var modelSyncTask: Task<Void, Never>?
+    @ObservationIgnored var modelSyncVersion: Int = 0
+    @ObservationIgnored var uploadTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var streamGenerations: [String: UInt64] = [:]
+    @ObservationIgnored var nextStreamGeneration: UInt64 = 0
+    @ObservationIgnored var settledOperationIds: Set<String> = []
+    @ObservationIgnored var lastSyncNeededAt: [String: Date] = [:]
+    @ObservationIgnored var messagesLoadSeq: [String: UInt64] = [:]
+    @ObservationIgnored var completionTasks: [String: Task<Void, Never>] = [:]
     private static let lastSignedInUserIdKey = "io.github.navies0911.lobechamber.lastUserId.v1"
 
     struct PendingStreamChunk {
@@ -241,11 +259,11 @@ final class AppState {
 
     var isCurrentChatRunning: Bool {
         guard let run = activeLiveRun else { return false }
-        return run.status == .connecting || run.status == .running
+        return !run.isSettling && (run.status == .connecting || run.status == .running)
     }
 
     var hasAnyRunningOrAttention: Bool {
-        if liveRuns.values.contains(where: { $0.status == .connecting || $0.status == .running || $0.status == .waitingForHuman }) {
+        if liveRuns.values.contains(where: { $0.status == .waitingForHuman || (!$0.isSettling && ($0.status == .connecting || $0.status == .running)) }) {
             return true
         }
         return topics.contains(where: { isTopicVisible($0) && ($0.status == .running || $0.status == .waitingForHuman) })
@@ -270,14 +288,16 @@ final class AppState {
         }
         for (key, run) in liveRuns where key != activeTopicId && key != activeDraftKey && key.hasPrefix("draft-") {
             if run.status == .waitingForHuman { return .attention }
-            if run.status == .running || run.status == .connecting { best = .running }
+            if !run.isSettling && (run.status == .running || run.status == .connecting) { best = .running }
         }
         return best
     }
 
     var activeModel: ModelItem? {
-        let modelId = activeTopic?.model ?? settings.preferredModelId ?? activeAgent?.model
-        let providerId = activeTopic?.provider ?? settings.preferredProviderId ?? activeAgent?.provider
+        let overrideKey = activeTopicId ?? activeDraftKey
+        let overrideRef = overrideKey.flatMap { selectedModelOverrideByTopic[$0] }
+        let modelId = overrideRef?.model ?? activeTopic?.model ?? settings.preferredModelId ?? activeAgent?.model
+        let providerId = overrideRef?.provider ?? activeTopic?.provider ?? settings.preferredProviderId ?? activeAgent?.provider
         let chatModels = models.filter {
             $0.enabled && $0.type == "chat" && !$0.id.lowercased().contains("embedding")
         }
@@ -558,6 +578,22 @@ final class AppState {
         if let db = database {
             try? await db.clearAll()
         }
+        for (_, task) in uploadTasks { task.cancel() }
+        uploadTasks.removeAll()
+        FileTransferService.clearAllStagedFiles()
+        modelSyncTask?.cancel()
+        modelSyncTask = nil
+        modelSyncVersion = 0
+        confirmedTopicModels = [:]
+        confirmedAgentModels = [:]
+        protectedTopicModelUntil = [:]
+        selectedModelOverrideByTopic = [:]
+        settledOperationIds = []
+        lastSyncNeededAt = [:]
+        messagesLoadSeq = [:]
+        streamGenerations = [:]
+        for (_, task) in completionTasks { task.cancel() }
+        completionTasks.removeAll()
         try? files.clearPreviewCache()
         MarkdownRenderCache.shared.removeAll()
         normalizedTurnsCache = nil
@@ -595,6 +631,9 @@ final class AppState {
     func bootstrap() async {
         authPhase = .checking
         isUnauthorizedHalted = false
+        Task.detached(priority: .utility) {
+            FileTransferService.cleanupStaleStagedFiles(olderThan: 86_400)
+        }
         guard let saved = await sessionStore.load(), !saved.serverURL.isEmpty else {
             hasCachedSession = false
             authPhase = .signedOut
@@ -762,10 +801,25 @@ final class AppState {
         isSceneActive = (phase == .active)
         updateClockState()
         if phase == .active {
-            if case .signedIn = authPhase, !isUnauthorizedHalted {
+            if case .connectionError = authPhase {
+                Task { await bootstrap() }
+            } else if case .signedIn = authPhase, !isUnauthorizedHalted {
                 startDevicePolling()
-                Task { await refreshDevicesAndStatus() }
-                Task { await refreshTopicsOnly() }
+                let activeClients = Array(streamClients.values)
+                if !activeClients.isEmpty {
+                    Task {
+                        for client in activeClients {
+                            await client.nudge()
+                        }
+                    }
+                }
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.refreshDevicesAndStatus()
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    await self.refreshTopicsOnly(silent: true)
+                }
             }
         } else {
             stopDevicePolling()
@@ -878,6 +932,7 @@ final class AppState {
                 defaultProviderId = mp.defaultProviderId
             }
             modelsError = nil
+            lastSyncError = nil
             isConnectionWarmed = true
             isOffline = false
         } catch let err as APIError where err.isUnauthorized {
@@ -925,6 +980,14 @@ final class AppState {
 
         if !fetchedAgents.isEmpty {
             agents = fetchedAgents
+            for ag in fetchedAgents {
+                if let m = ag.model, !m.isEmpty {
+                    confirmedAgentModels[ag.id] = ModelRef(
+                        model: m,
+                        provider: ag.provider ?? confirmedAgentModels[ag.id]?.provider ?? ""
+                    )
+                }
+            }
             if activeAgentId.isEmpty || !agents.contains(where: { $0.id == activeAgentId }) {
                 activeAgentId = inbox?.id
                     ?? agents.first(where: { $0.slug == "inbox" })?.id
@@ -940,6 +1003,14 @@ final class AppState {
                     agents[curIdx].systemRole = full.systemRole ?? agents[curIdx].systemRole
                     agents[curIdx].params = full.params ?? agents[curIdx].params
                     agents[curIdx].chatConfig = full.chatConfig ?? agents[curIdx].chatConfig
+                    if let fm = full.model, !fm.isEmpty {
+                        agents[curIdx].model = fm
+                        agents[curIdx].provider = full.provider ?? agents[curIdx].provider
+                        confirmedAgentModels[targetId] = ModelRef(
+                            model: fm,
+                            provider: full.provider ?? agents[curIdx].provider ?? ""
+                        )
+                    }
                 }
             }
             return true
@@ -947,7 +1018,6 @@ final class AppState {
 
         if !anySucceeded {
             if case .failure(let err) = agentsResult {
-                lastSyncError = lastSyncError ?? err.localizedDescription
                 await DiagnosticsLogger.shared.log("agents", "Fetch failed: \(err.localizedDescription)")
             }
         }
@@ -964,6 +1034,7 @@ final class AppState {
         }
 
         let client = api
+        var firstCoreError: String?
 
         // Warm a single HTTP/2 TLS socket before issuing parallel requests so they multiplex cleanly
         if !isConnectionWarmed {
@@ -977,7 +1048,7 @@ final class AppState {
                     handleUnauthorized(err)
                     return
                 }
-                lastSyncError = err.localizedDescription
+                firstCoreError = firstCoreError ?? err.localizedDescription
                 await DiagnosticsLogger.shared.log("config", "Warm getGlobalConfig failed: \(err.localizedDescription)")
             }
         } else {
@@ -1006,7 +1077,6 @@ final class AppState {
                 handleUnauthorized(err)
                 return
             }
-            lastSyncError = lastSyncError ?? err.localizedDescription
             await DiagnosticsLogger.shared.log("user", "getUserState failed: \(err.localizedDescription)")
         }
 
@@ -1025,7 +1095,9 @@ final class AppState {
                 return
             }
             modelsError = err.localizedDescription
-            lastSyncError = lastSyncError ?? err.localizedDescription
+            if models.isEmpty {
+                firstCoreError = firstCoreError ?? err.localizedDescription
+            }
             await DiagnosticsLogger.shared.log("models", "getModelsAndProviders failed: \(err.localizedDescription)")
         }
         isLoadingModels = false
@@ -1033,37 +1105,96 @@ final class AppState {
         // Load devices & working dirs BEFORE topics so offline-device chats never flash
         await refreshDevicesAndStatus()
         await refreshProjectsAndDirs()
-        await refreshTopicsOnly()
+        await refreshTopicsOnly(silent: silent)
         await refreshConnectors()
 
-        if lastSyncError == nil { isOffline = false }
+        if models.isEmpty && agents.isEmpty, let coreErr = firstCoreError {
+            lastSyncError = lastSyncError ?? coreErr
+        } else if !models.isEmpty || !agents.isEmpty || !topics.isEmpty {
+            isOffline = false
+        }
         updateClockState()
     }
 
-    func refreshTopicsOnly() async {
-        do {
-            async let recentTask = api.getRecentTopics(limit: 50)
-            async let allTask = api.getTopics(agentId: nil, sortBy: "updatedAt", pageSize: 80)
-            async let statusTask = api.getTopics(agentId: nil, sortBy: "status", pageSize: 50)
+    func refreshTopicsOnly(silent: Bool = true) async {
+        let client = api
+        async let recentRes = captureResult { try await client.getRecentTopics(limit: 50) }
+        async let allRes = captureResult { try await client.getTopics(agentId: nil, sortBy: "updatedAt", pageSize: 80) }
+        async let statusRes = captureResult { try await client.getTopics(agentId: nil, sortBy: "status", pageSize: 50) }
 
-            let recent = (try? await recentTask) ?? []
-            let all = try await allTask
-            let byStatus = (try? await statusTask) ?? []
+        let rRecent = await recentRes
+        let rAll = await allRes
+        let rStatus = await statusRes
 
-            let combined = mergeTopicLists(existing: topics, incoming: recent + all + byStatus)
-            topics = combined
-            isOffline = false
-            lastSyncError = nil
-            persistTopics()
-            reconcileRemoteRunningTopics(combined)
-            updateClockState()
-        } catch let err as APIError where err.isUnauthorized {
-            handleUnauthorized(err)
-        } catch {
-            isOffline = true
-            lastSyncError = error.localizedDescription
-            await DiagnosticsLogger.shared.log("sync", "Topic refresh failed: \(error.localizedDescription)")
+        for res in [rRecent, rAll, rStatus] {
+            if case .failure(let err) = res, isUnauthorized(err) {
+                handleUnauthorized(err)
+                return
+            }
         }
+
+        var succeededCount = 0
+        var recent: [TopicItem] = []
+        var all: [TopicItem] = []
+        var byStatus: [TopicItem] = []
+
+        if case .success(let list) = rRecent { recent = list; succeededCount += 1 }
+        if case .success(let list) = rAll { all = list; succeededCount += 1 }
+        if case .success(let list) = rStatus { byStatus = list; succeededCount += 1 }
+
+        if succeededCount == 0 {
+            let primaryError: Error? = {
+                if case .failure(let e) = rAll { return e }
+                if case .failure(let e) = rRecent { return e }
+                if case .failure(let e) = rStatus { return e }
+                return nil
+            }()
+            if silent && !topics.isEmpty {
+                await DiagnosticsLogger.shared.log("sync", "Silent topic refresh failed, retrying once")
+                try? await Task.sleep(for: .milliseconds(600))
+                if let retryList = try? await client.getTopics(agentId: nil, sortBy: "updatedAt", pageSize: 80) {
+                    all = retryList
+                    succeededCount = 1
+                }
+            }
+            if succeededCount == 0 {
+                if let err = primaryError {
+                    if isUnauthorized(err) {
+                        handleUnauthorized(err)
+                        return
+                    }
+                    isOffline = true
+                    lastSyncError = err.localizedDescription
+                    await DiagnosticsLogger.shared.log("sync", "Topic refresh failed: \(err.localizedDescription)")
+                }
+                return
+            }
+        }
+
+        let now = Date()
+        for item in recent + byStatus + all {
+            if let m = item.model, !m.isEmpty {
+                let serverRef = ModelRef(
+                    model: m,
+                    provider: item.provider ?? confirmedTopicModels[item.id]?.provider ?? ""
+                )
+                if let guardEntry = protectedTopicModelUntil[item.id], now < guardEntry.until {
+                    if guardEntry.ref == serverRef {
+                        confirmedTopicModels[item.id] = serverRef
+                    }
+                } else {
+                    confirmedTopicModels[item.id] = serverRef
+                }
+            }
+        }
+
+        let combined = mergeTopicLists(existing: topics, incoming: recent + byStatus + all)
+        topics = combined
+        isOffline = false
+        lastSyncError = nil
+        persistTopics()
+        reconcileRemoteRunningTopics(combined)
+        updateClockState()
     }
 
     func mergeTopicLists(existing: [TopicItem], incoming: [TopicItem]) -> [TopicItem] {
@@ -1079,6 +1210,8 @@ final class AppState {
                 if item.projectId == nil { item.projectId = prev.projectId }
                 if item.projectWorkingDirectoryId == nil { item.projectWorkingDirectoryId = prev.projectWorkingDirectoryId }
                 if item.agentId == nil { item.agentId = prev.agentId }
+                if item.model == nil { item.model = prev.model }
+                if item.provider == nil { item.provider = prev.provider }
                 if item.metadata == nil {
                     item.metadata = prev.metadata
                 } else if let prevMeta = prev.metadata {
@@ -1096,6 +1229,8 @@ final class AppState {
             if let old = existingById[item.id] {
                 if item.projectId == nil { item.projectId = old.projectId }
                 if item.agentId == nil { item.agentId = old.agentId }
+                if item.model == nil { item.model = old.model }
+                if item.provider == nil { item.provider = old.provider }
                 if item.metadata?.deviceId == nil, let oldDev = old.metadata?.deviceId {
                     var meta = item.metadata ?? TopicMetadata()
                     meta.deviceId = oldDev
@@ -1107,6 +1242,22 @@ final class AppState {
                     item.metadata = meta
                 }
             }
+            // Strip already-settled runningOperation metadata so we never re-attach to finished runs
+            if let roId = item.metadata?.runningOperation?.operationId,
+               !roId.isEmpty,
+               settledOperationIds.contains(roId) {
+                var meta = item.metadata ?? TopicMetadata()
+                meta.runningOperation = nil
+                item.metadata = meta
+                if item.status == .running || item.status == .waitingForHuman {
+                    let prevStatus = existingById[item.id]?.status
+                    if prevStatus != .running && prevStatus != .waitingForHuman {
+                        item.status = prevStatus ?? .active
+                    } else {
+                        item.status = .active
+                    }
+                }
+            }
             // Protect recently renamed/auto-named titles from stale refresh overwrite (20s window)
             if let guardEntry = protectedTitleUntil[item.id] {
                 if now < guardEntry.until {
@@ -1115,8 +1266,20 @@ final class AppState {
                     protectedTitleUntil.removeValue(forKey: item.id)
                 }
             }
+            // Protect recently switched model from stale refresh overwrite (25s window)
+            if let modelGuard = protectedTopicModelUntil[item.id] {
+                if now < modelGuard.until {
+                    item.model = modelGuard.ref.model
+                    item.provider = modelGuard.ref.provider
+                } else {
+                    protectedTopicModelUntil.removeValue(forKey: item.id)
+                    if selectedModelOverrideByTopic[item.id] == modelGuard.ref {
+                        selectedModelOverrideByTopic.removeValue(forKey: item.id)
+                    }
+                }
+            }
             // Protect locally active live runs from being downgraded to stale status
-            if let run = liveRuns[item.id] {
+            if let run = liveRuns[item.id], !run.isSettling {
                 switch run.status {
                 case .connecting, .running:
                     item.status = .running
@@ -1366,8 +1529,12 @@ final class AppState {
 
         if let run = liveRuns[topicId], run.status == .waitingForHuman {
             await fetchInterventions(operationId: run.operationId)
-        } else if let opId = topics.first(where: { $0.id == topicId })?.metadata?.runningOperation?.operationId,
-                  !opId.isEmpty, liveRuns[topicId] == nil {
+        } else if let topic = topics.first(where: { $0.id == topicId }),
+                  (topic.status == .running || topic.status == .waitingForHuman),
+                  let opId = topic.metadata?.runningOperation?.operationId,
+                  !opId.isEmpty,
+                  !settledOperationIds.contains(opId),
+                  liveRuns[topicId] == nil {
             attachToExistingOperation(topicId: topicId, operationId: opId)
         }
     }
@@ -1391,18 +1558,42 @@ final class AppState {
         isLoadingMessages = (messagesByTopic[topicId]?.isEmpty ?? true)
         defer { isLoadingMessages = false }
 
+        let seq = (messagesLoadSeq[topicId] ?? 0) &+ 1
+        messagesLoadSeq[topicId] = seq
+
         do {
-            let fetched = try await api.getMessages(agentId: agentId, topicId: topicId)
+            var fetched = try await api.getMessages(agentId: agentId, topicId: topicId)
+            guard messagesLoadSeq[topicId] == seq else { return }
+            if execTasks[topicId] != nil,
+               let existing = messagesByTopic[topicId] {
+                let localPending = existing.filter { $0.id.hasPrefix("local-") }
+                if !localPending.isEmpty {
+                    let tailUser = fetched.last(where: { $0.role == "user" })
+                    for localMsg in localPending {
+                        let alreadyPersisted = tailUser.map {
+                            $0.content == localMsg.content
+                                && $0.imageList.count >= localMsg.imageList.count
+                                && $0.fileList.count >= localMsg.fileList.count
+                        } ?? false
+                        if !alreadyPersisted {
+                            fetched.append(localMsg)
+                        }
+                    }
+                }
+            }
             storeMessagesInMemory(fetched, forTopicId: topicId)
-            persistMessages(fetched, forTopicId: topicId)
+            persistMessages(fetched.filter { !$0.id.hasPrefix("local-") }, forTopicId: topicId)
             isOffline = false
+            lastSyncError = nil
             messagesErrorByTopic.removeValue(forKey: topicId)
             if topicId == activeTopicId {
                 messagesError = nil
             }
         } catch let err as APIError where err.isUnauthorized {
+            guard messagesLoadSeq[topicId] == seq else { return }
             handleUnauthorized(err)
         } catch {
+            guard messagesLoadSeq[topicId] == seq else { return }
             messagesErrorByTopic[topicId] = error.localizedDescription
             if topicId == activeTopicId {
                 messagesError = error.localizedDescription
@@ -1540,7 +1731,7 @@ final class AppState {
         providerId: String?,
         effort: ReasoningEffort,
         updateModel: Bool
-    ) async {
+    ) async throws {
         guard !agentId.isEmpty else { return }
         var ag = agents.first(where: { $0.id == agentId })
         if ag == nil || ag?.chatConfig == nil {
@@ -1585,7 +1776,7 @@ final class AppState {
                 patch["provider"] = .string(pid)
             }
         }
-        try? await api.updateAgentConfig(agentId: agentId, value: patch)
+        try await api.updateAgentConfig(agentId: agentId, value: patch)
         if let idx = agents.firstIndex(where: { $0.id == agentId }) {
             if updateModel, let mid = modelId, !mid.isEmpty {
                 agents[idx].model = mid
@@ -1595,6 +1786,9 @@ final class AppState {
             }
             agents[idx].params = .object(curParams)
             agents[idx].chatConfig = .object(curChatConfig)
+        }
+        if updateModel, let mid = modelId, !mid.isEmpty {
+            confirmedAgentModels[agentId] = ModelRef(model: mid, provider: providerId ?? "")
         }
     }
 
@@ -1606,40 +1800,75 @@ final class AppState {
         }
         let targetAgentId = activeTopic?.agentId ?? activeAgentId
         if !targetAgentId.isEmpty {
-            await syncAgentModelAndEffort(
-                agentId: targetAgentId,
-                modelId: model.id,
-                providerId: model.providerId,
-                effort: normalized,
-                updateModel: false
-            )
+            do {
+                try await syncAgentModelAndEffort(
+                    agentId: targetAgentId,
+                    modelId: model.id,
+                    providerId: model.providerId,
+                    effort: normalized,
+                    updateModel: false
+                )
+            } catch {
+                await DiagnosticsLogger.shared.log("model", "setReasoningEffort sync failed: \(error.localizedDescription)")
+            }
         }
         hapticSelectionNonce &+= 1
     }
 
-    func selectModel(_ model: ModelItem) async {
+    func selectModel(_ model: ModelItem) {
+        let ref = ModelRef(model: model.id, provider: model.providerId)
         updateSettings { s in
             s.preferredModelId = model.id
             s.preferredProviderId = model.providerId
         }
-        if let tid = activeTopicId, let idx = topics.firstIndex(where: { $0.id == tid }) {
-            topics[idx].model = model.id
-            topics[idx].provider = model.providerId
-            persistTopics()
-            try? await api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
+        let tid = activeTopicId
+        let draftKey = activeDraftKey
+        if let tid {
+            selectedModelOverrideByTopic[tid] = ref
+            protectedTopicModelUntil[tid] = (ref, Date().addingTimeInterval(25))
+            if let idx = topics.firstIndex(where: { $0.id == tid }) {
+                topics[idx].model = model.id
+                topics[idx].provider = model.providerId
+                persistTopics()
+            }
+        } else if let draftKey {
+            selectedModelOverrideByTopic[draftKey] = ref
         }
         let targetAgentId = activeTopic?.agentId ?? activeAgentId
         let effort = model.normalizedReasoningEffort(settings.reasoningEffortByModel[model.id])
-        if !targetAgentId.isEmpty {
-            await syncAgentModelAndEffort(
-                agentId: targetAgentId,
-                modelId: model.id,
-                providerId: model.providerId,
-                effort: effort,
-                updateModel: true
-            )
-        }
         hapticSelectionNonce &+= 1
+
+        modelSyncVersion &+= 1
+        let version = modelSyncVersion
+        modelSyncTask?.cancel()
+        modelSyncTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                if let tid, !tid.hasPrefix("draft-") {
+                    try await self.api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
+                    guard !Task.isCancelled else { return }
+                    self.confirmedTopicModels[tid] = ref
+                }
+                if !targetAgentId.isEmpty {
+                    try await self.syncAgentModelAndEffort(
+                        agentId: targetAgentId,
+                        modelId: model.id,
+                        providerId: model.providerId,
+                        effort: effort,
+                        updateModel: true
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch let err as APIError where err.isUnauthorized {
+                self.handleUnauthorized(err)
+            } catch {
+                await DiagnosticsLogger.shared.log("model", "Background selectModel sync failed: \(error.localizedDescription)")
+                if self.modelSyncVersion == version {
+                    self.showToast("模型切换暂未同步到服务器，发送时会自动重试", isError: false)
+                }
+            }
+        }
     }
 
     func createOrUpdateProject(existingId: String?, name: String, description: String?, identifier: String?) async throws {

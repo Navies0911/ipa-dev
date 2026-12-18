@@ -113,20 +113,20 @@ struct MarkdownRenderer: View, Equatable {
             : MarkdownRenderCache.shared.segments(for: content)
 
         VStack(alignment: .leading, spacing: OCSpacing.md) {
-            ForEach(segments) { segment in
-                segmentView(segment)
+            ForEach(Array(segments.enumerated()), id: \.element.id) { idx, segment in
+                segmentView(segment, isLastStreamingSegment: isStreaming && idx == segments.count - 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: MarkdownSegment) -> some View {
+    private func segmentView(_ segment: MarkdownSegment, isLastStreamingSegment: Bool) -> some View {
         switch segment {
         case .markdown(_, let text):
             MarkdownDocumentView(
                 source: text,
-                isStreaming: isStreaming,
+                isStreaming: isLastStreamingSegment,
                 theme: theme,
                 bodyFontSize: bodyFontSize,
                 codeFontSize: codeFontSize,

@@ -43,15 +43,28 @@ struct AuthenticatedImageView: View {
         AuthenticatedImageFetcher.resolveURLString(urlString, serverBaseURL: serverBaseURL)
     }
 
+    private var syncCachedImage: UIImage? {
+        let primary = resolvedURLString
+        if !primary.isEmpty, let cached = AuthenticatedImageCache.shared.image(forKey: primary) {
+            return cached
+        }
+        if let fileId, !fileId.isEmpty,
+           let cached = AuthenticatedImageCache.shared.image(forKey: "file:\(fileId)") {
+            return cached
+        }
+        return nil
+    }
+
     @ViewBuilder
     var body: some View {
+        let activeImage = image ?? syncCachedImage
         if onTapImage != nil {
             contentView
         } else {
             contentView
                 .fullScreenCover(isPresented: $showFallbackLightbox) {
-                    if let image {
-                        ImageLightboxSheet(image: image, title: title)
+                    if let activeImage {
+                        ImageLightboxSheet(image: activeImage, title: title)
                     }
                 }
         }
@@ -59,9 +72,10 @@ struct AuthenticatedImageView: View {
 
     private var contentView: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let displayImage = image ?? syncCachedImage
 
         return Group {
-            if let image {
+            if let displayImage {
                 Button {
                     OCHaptics.selection()
                     if let onTapImage {
@@ -73,7 +87,7 @@ struct AuthenticatedImageView: View {
                         showFallbackLightbox = true
                     }
                 } label: {
-                    Image(uiImage: image)
+                    Image(uiImage: displayImage)
                         .resizable()
                         .scaledToFit()
                         .frame(maxHeight: maxHeight)
@@ -266,7 +280,13 @@ enum AuthenticatedImageFetcher {
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
         request.assumesHTTP3Capable = false
-        let (data, response) = try await directSession.data(for: request)
+        let (data, response) = try await TRPCClient.performData(
+            request,
+            using: directSession,
+            isIdempotent: true,
+            category: "images",
+            label: "direct-download"
+        )
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Invalid HTTP response")
         }

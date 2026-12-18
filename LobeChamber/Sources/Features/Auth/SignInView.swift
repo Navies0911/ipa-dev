@@ -16,6 +16,8 @@ struct SignInView: View {
     @State private var serverReachable: Bool?
     @State private var lastVerifiedURL: String = ""
     @State private var errorMessage: String?
+    @State private var retryStatus: String?
+    @State private var verifyServerTask: Task<Void, Never>?
     @State private var isWebLoginPresented: Bool = false
     @State private var normalizedWebLoginURL: String = ""
     @FocusState private var focusedField: Field?
@@ -53,18 +55,37 @@ struct SignInView: View {
                 .frame(maxWidth: 440)
                 .frame(maxWidth: .infinity)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
+        }
+        .background(KeyboardDismissTapInstaller().allowsHitTesting(false))
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focusedField != nil {
+                    Spacer()
+                    Button {
+                        focusedField = nil
+                        dismissGlobalKeyboard()
+                    } label: {
+                        Label("收起", systemImage: "keyboard.chevron.compact.down")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                }
+            }
         }
         .onAppear {
             if serverURLInput.isEmpty && !appState.currentServerURL.isEmpty {
                 serverURLInput = appState.currentServerURL
             }
         }
+        .onDisappear {
+            verifyServerTask?.cancel()
+            verifyServerTask = nil
+        }
         .onChange(of: focusedField) { oldField, newField in
             if oldField == .server && newField != .server {
                 let trimmed = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && trimmed != lastVerifiedURL && !isCheckingServer {
-                    Task { await verifyServer() }
+                    startVerifyServer()
                 }
             }
         }
@@ -162,7 +183,7 @@ struct SignInView: View {
                 .foregroundStyle(theme.textPrimary)
                 .onSubmit {
                     focusedField = .email
-                    Task { await verifyServer() }
+                    startVerifyServer()
                 }
                 .onChange(of: serverURLInput) { _, newValue in
                     if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != lastVerifiedURL {
@@ -196,7 +217,7 @@ struct SignInView: View {
                 .background(theme.statusCompletedBg, in: Capsule())
             } else {
                 Button {
-                    Task { await verifyServer() }
+                    startVerifyServer()
                 } label: {
                     HStack(spacing: 3) {
                         Circle()
@@ -215,7 +236,7 @@ struct SignInView: View {
             }
         } else if !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Button {
-                Task { await verifyServer() }
+                startVerifyServer()
             } label: {
                 Text("检测")
                     .font(.system(size: 11.5, weight: .medium))
@@ -409,12 +430,26 @@ struct SignInView: View {
                 .padding(.vertical, 10)
                 .background(theme.statusErrorBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if isSubmitting, let retryStatus {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                        .tint(theme.accentPrimary)
+                    Text(retryStatus)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.textMuted)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(theme.bgTile, in: Capsule())
+                .transition(.opacity)
             } else {
                 Color.clear.frame(height: 1)
             }
         }
         .frame(minHeight: 44)
         .animation(OCMotion.popup, value: errorMessage)
+        .animation(OCMotion.popup, value: retryStatus)
     }
 
     private var footnoteSection: some View {
@@ -441,6 +476,11 @@ struct SignInView: View {
         return baseOk
     }
 
+    private func startVerifyServer() {
+        verifyServerTask?.cancel()
+        verifyServerTask = Task { await verifyServer() }
+    }
+
     private func verifyServer() async {
         let raw = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
@@ -451,14 +491,18 @@ struct SignInView: View {
         isCheckingServer = true
         defer { isCheckingServer = false }
         let ok = (try? await appState.authService.checkServerHealth(serverURL: normalized)) ?? false
+        guard !Task.isCancelled else { return }
         lastVerifiedURL = normalized
         serverURLInput = normalized
         serverReachable = ok
     }
 
     private func submitAuth() async {
+        verifyServerTask?.cancel()
+        verifyServerTask = nil
         focusedField = nil
         errorMessage = nil
+        retryStatus = nil
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         if authMode == .signUp {
             if password.count < 8 {
@@ -473,7 +517,16 @@ struct SignInView: View {
             }
         }
         isSubmitting = true
-        defer { isSubmitting = false }
+        defer {
+            isSubmitting = false
+            retryStatus = nil
+        }
+
+        let handleRetry: @Sendable (Int, Int) -> Void = { attempt, maxRetries in
+            Task { @MainActor in
+                retryStatus = "正在建立安全连接，自动重试中 (\(attempt)/\(maxRetries))…"
+            }
+        }
 
         do {
             let normalized = try appState.authService.normalizeServerURL(serverURLInput)
@@ -485,15 +538,18 @@ struct SignInView: View {
                     serverURL: normalized,
                     email: trimmedEmail,
                     password: password,
-                    name: displayName
+                    name: displayName,
+                    onRetry: handleRetry
                 )
             } else {
                 user = try await appState.authService.signInEmail(
                     serverURL: normalized,
                     email: trimmedEmail,
-                    password: password
+                    password: password,
+                    onRetry: handleRetry
                 )
             }
+            retryStatus = nil
             serverReachable = true
             password = ""
             confirmPassword = ""

@@ -1,55 +1,310 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 extension AppState {
     // MARK: - Attachments
     func attachData(_ data: Data, filename: String, mimeType: String) {
-        let prepared = ImageTranscoder.prepareForUpload(data: data, filename: filename, mimeType: mimeType)
+        let size = Int64(data.count)
+        if size > FileTransferService.hardMaxFileBytes {
+            showToast("单个文件不能超过 200 MB（当前约 \(FileTransferService.formatMB(size)) MB）", isError: true)
+            return
+        }
+        if size > FileTransferService.recommendedMaxFileBytes {
+            showToast("大文件（约 \(FileTransferService.formatMB(size)) MB），超过 100 MB 将在分析后更快自动清理（内置解析上限 64 MB）")
+        }
+
         let pending = PendingAttachment(
-            filename: prepared.filename,
-            mimeType: prepared.mimeType,
-            byteSize: Int64(prepared.data.count),
-            thumbnailData: prepared.thumbnail,
-            status: .uploading(progress: 0.15)
+            filename: filename,
+            mimeType: mimeType,
+            byteSize: size,
+            thumbnailData: nil,
+            localFileURL: nil,
+            status: .uploading(progress: 0.01)
         )
         pendingAttachments.append(pending)
         let attachmentId = pending.id
-        let uploadService = files
+        let isImageHint = pending.isImage
 
-        Task { [weak self] in
+        uploadTasks[attachmentId] = Task { [weak self] in
+            guard let self else { return }
             do {
-                let uploaded = try await uploadService.upload(
-                    data: prepared.data,
-                    filename: prepared.filename,
-                    mimeType: prepared.mimeType
-                )
-                guard let self else { return }
-                if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
-                    self.pendingAttachments[idx].status = .ready(fileId: uploaded.fileId, remoteUrl: uploaded.url)
+                let prepared = try await Task.detached(priority: .userInitiated) {
+                    () throws -> (url: URL, filename: String, mimeType: String, byteSize: Int64, thumbnail: Data?, isImage: Bool) in
+                    try Task.checkCancellation()
+                    if isImageHint && size <= FileTransferService.inlineImageTranscodeLimitBytes {
+                        let isHEIC = ImageTranscoder.isHEICOrHEIF(filename: filename, mimeType: mimeType)
+                        let out = ImageTranscoder.prepareForUpload(
+                            data: data,
+                            filename: filename,
+                            mimeType: mimeType,
+                            maxDimension: 2048,
+                            quality: isHEIC ? 0.88 : 0.85
+                        )
+                        let staged = try FileTransferService.stageData(out.data, id: attachmentId, filename: out.filename)
+                        return (staged, out.filename, out.mimeType, Int64(out.data.count), out.thumbnail, true)
+                    } else {
+                        let staged = try FileTransferService.stageData(data, id: attachmentId, filename: filename)
+                        return (staged, filename, mimeType, size, nil, isImageHint)
+                    }
+                }.value
+                guard !Task.isCancelled else {
+                    FileTransferService.removeStagedFile(at: prepared.url)
+                    return
                 }
+                if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                    self.pendingAttachments[idx].filename = prepared.filename
+                    self.pendingAttachments[idx].mimeType = prepared.mimeType
+                    self.pendingAttachments[idx].byteSize = prepared.byteSize
+                    self.pendingAttachments[idx].thumbnailData = prepared.thumbnail
+                    self.pendingAttachments[idx].localFileURL = prepared.url
+                    self.pendingAttachments[idx].status = .uploading(progress: 0.03)
+                } else {
+                    FileTransferService.removeStagedFile(at: prepared.url)
+                    return
+                }
+                await self.performStagedUpload(
+                    attachmentId: attachmentId,
+                    fileURL: prepared.url,
+                    filename: prepared.filename,
+                    mimeType: prepared.mimeType,
+                    byteSize: prepared.byteSize,
+                    isImage: prepared.isImage,
+                    thumbnailData: prepared.thumbnail
+                )
+            } catch is CancellationError {
+                self.uploadTasks.removeValue(forKey: attachmentId)
             } catch {
-                guard let self else { return }
+                self.uploadTasks.removeValue(forKey: attachmentId)
                 if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
                     self.pendingAttachments[idx].status = .failed(error.localizedDescription)
                 }
-                self.showToast("附件上传失败：\(error.localizedDescription)", isError: true)
+                self.showToast("附件处理失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func attachFile(at sourceURL: URL, filename: String, mimeType: String) {
+        let pending = PendingAttachment(
+            filename: filename,
+            mimeType: mimeType,
+            byteSize: 0,
+            thumbnailData: nil,
+            localFileURL: nil,
+            status: .uploading(progress: 0.01)
+        )
+        pendingAttachments.append(pending)
+        let attachmentId = pending.id
+        let isImageHint = pending.isImage
+
+        uploadTasks[attachmentId] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let prepared = try await Task.detached(priority: .userInitiated) {
+                    () throws -> (url: URL, filename: String, mimeType: String, byteSize: Int64, thumbnail: Data?, isImage: Bool) in
+                    let accessing = sourceURL.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessing { sourceURL.stopAccessingSecurityScopedResource() }
+                    }
+                    try Task.checkCancellation()
+                    if let preSize = FileTransferService.fileSizeBytes(at: sourceURL),
+                       preSize > FileTransferService.hardMaxFileBytes {
+                        throw APIError.preconditionFailed(
+                            "单个文件不能超过 200 MB（当前约 \(FileTransferService.formatMB(preSize)) MB）"
+                        )
+                    }
+                    var staged = try FileTransferService.stageFile(from: sourceURL, id: attachmentId, filename: filename)
+                    let actualSize = FileTransferService.fileSizeBytes(at: staged) ?? 0
+                    if actualSize > FileTransferService.hardMaxFileBytes {
+                        FileTransferService.removeStagedFile(at: staged)
+                        throw APIError.preconditionFailed(
+                            "单个文件不能超过 200 MB（当前约 \(FileTransferService.formatMB(actualSize)) MB）"
+                        )
+                    }
+                    try Task.checkCancellation()
+                    if isImageHint && actualSize > 0 && actualSize <= FileTransferService.inlineImageTranscodeLimitBytes,
+                       let rawData = try? Data(contentsOf: staged) {
+                        let isHEIC = ImageTranscoder.isHEICOrHEIF(filename: filename, mimeType: mimeType)
+                        let out = ImageTranscoder.prepareForUpload(
+                            data: rawData,
+                            filename: filename,
+                            mimeType: mimeType,
+                            maxDimension: 2048,
+                            quality: isHEIC ? 0.88 : 0.85
+                        )
+                        if out.filename != filename || out.data.count != rawData.count {
+                            FileTransferService.removeStagedFile(at: staged)
+                            staged = try FileTransferService.stageData(out.data, id: attachmentId, filename: out.filename)
+                        }
+                        return (staged, out.filename, out.mimeType, Int64(out.data.count), out.thumbnail, true)
+                    }
+                    return (staged, filename, mimeType, actualSize, nil, isImageHint)
+                }.value
+
+                guard !Task.isCancelled else {
+                    FileTransferService.removeStagedFile(at: prepared.url)
+                    return
+                }
+                if prepared.byteSize > FileTransferService.recommendedMaxFileBytes {
+                    self.showToast("大文件（约 \(FileTransferService.formatMB(prepared.byteSize)) MB），超过 100 MB 将在分析后更快自动清理（内置解析上限 64 MB）")
+                }
+                if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                    self.pendingAttachments[idx].filename = prepared.filename
+                    self.pendingAttachments[idx].mimeType = prepared.mimeType
+                    self.pendingAttachments[idx].byteSize = prepared.byteSize
+                    self.pendingAttachments[idx].thumbnailData = prepared.thumbnail
+                    self.pendingAttachments[idx].localFileURL = prepared.url
+                    self.pendingAttachments[idx].status = .uploading(progress: 0.03)
+                } else {
+                    FileTransferService.removeStagedFile(at: prepared.url)
+                    return
+                }
+                await self.performStagedUpload(
+                    attachmentId: attachmentId,
+                    fileURL: prepared.url,
+                    filename: prepared.filename,
+                    mimeType: prepared.mimeType,
+                    byteSize: prepared.byteSize,
+                    isImage: prepared.isImage,
+                    thumbnailData: prepared.thumbnail
+                )
+            } catch is CancellationError {
+                self.uploadTasks.removeValue(forKey: attachmentId)
+            } catch let apiErr as APIError {
+                self.uploadTasks.removeValue(forKey: attachmentId)
+                if case .preconditionFailed = apiErr {
+                    self.pendingAttachments.removeAll { $0.id == attachmentId }
+                } else if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                    self.pendingAttachments[idx].status = .failed(apiErr.localizedDescription)
+                }
+                self.showToast(apiErr.localizedDescription, isError: true)
+            } catch {
+                self.uploadTasks.removeValue(forKey: attachmentId)
+                if let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                    self.pendingAttachments[idx].status = .failed(error.localizedDescription)
+                }
+                self.showToast("读取附件失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func retryPendingAttachment(_ id: UUID) {
+        guard let idx = pendingAttachments.firstIndex(where: { $0.id == id }) else { return }
+        let item = pendingAttachments[idx]
+        guard let localURL = item.localFileURL,
+              FileManager.default.fileExists(atPath: localURL.path) else {
+            pendingAttachments[idx].status = .failed("本地缓存已失效，请重新选择")
+            showToast("本地缓存已失效，请重新选择该文件", isError: true)
+            return
+        }
+        uploadTasks.removeValue(forKey: id)?.cancel()
+        pendingAttachments[idx].status = .uploading(progress: 0.02)
+        hapticSelectionNonce &+= 1
+        uploadTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.performStagedUpload(
+                attachmentId: id,
+                fileURL: localURL,
+                filename: item.filename,
+                mimeType: item.mimeType,
+                byteSize: item.byteSize,
+                isImage: item.isImage,
+                thumbnailData: item.thumbnailData
+            )
+        }
+    }
+
+    private func performStagedUpload(
+        attachmentId: UUID,
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        byteSize: Int64,
+        isImage: Bool,
+        thumbnailData: Data?
+    ) async {
+        let uploadService = files
+        let serverBase = currentServerURL
+        defer { uploadTasks.removeValue(forKey: attachmentId) }
+        do {
+            let uploaded = try await uploadService.uploadFile(
+                at: fileURL,
+                filename: filename,
+                mimeType: mimeType,
+                byteSize: byteSize > 0 ? byteSize : nil
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let idx = self.pendingAttachments.firstIndex(where: { $0.id == attachmentId }) else { return }
+                    if case .uploading = self.pendingAttachments[idx].status {
+                        self.pendingAttachments[idx].status = .uploading(progress: progress)
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if isImage {
+                let fileId = uploaded.fileId
+                let remoteUrl = uploaded.url
+                Task.detached(priority: .utility) {
+                    var cachedImage: UIImage?
+                    if byteSize <= 20 * 1024 * 1024, let data = try? Data(contentsOf: fileURL) {
+                        cachedImage = UIImage(data: data)
+                    }
+                    if cachedImage == nil, let thumb = thumbnailData {
+                        cachedImage = UIImage(data: thumb)
+                    }
+                    if let cachedImage {
+                        Self.storeImageInCache(cachedImage, fileId: fileId, remoteUrl: remoteUrl, serverBaseURL: serverBase)
+                    }
+                }
+            }
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].status = .ready(fileId: uploaded.fileId, remoteUrl: uploaded.url)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].status = .failed(error.localizedDescription)
+            }
+            showToast("附件上传失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private nonisolated static func storeImageInCache(
+        _ image: UIImage,
+        fileId: String,
+        remoteUrl: String?,
+        serverBaseURL: String
+    ) {
+        let cache = AuthenticatedImageCache.shared
+        cache.store(image, forKey: "file:\(fileId)")
+        let rel = "/f/\(fileId)"
+        cache.store(image, forKey: rel)
+        let resolvedRel = AuthenticatedImageFetcher.resolveURLString(rel, serverBaseURL: serverBaseURL)
+        if !resolvedRel.isEmpty {
+            cache.store(image, forKey: resolvedRel)
+        }
+        if let remoteUrl, !remoteUrl.isEmpty {
+            cache.store(image, forKey: remoteUrl)
+            let resolvedRemote = AuthenticatedImageFetcher.resolveURLString(remoteUrl, serverBaseURL: serverBaseURL)
+            if !resolvedRemote.isEmpty {
+                cache.store(image, forKey: resolvedRemote)
             }
         }
     }
 
     func removePendingAttachment(_ id: UUID) {
+        uploadTasks.removeValue(forKey: id)?.cancel()
+        if let existing = pendingAttachments.first(where: { $0.id == id }) {
+            FileTransferService.removeStagedFile(at: existing.localFileURL)
+        }
         pendingAttachments.removeAll { $0.id == id }
     }
 
     // MARK: - Send / Steer / Edit / Regenerate
     func sendCurrentComposer() async {
         let raw = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty || !readyAttachmentIds().isEmpty else { return }
-
-        if isActiveTopicBoundToOfflineDevice {
-            showToast("目标设备离线，无法发送。可在云端继续新对话。", isError: true)
-            return
-        }
 
         let uploading = pendingAttachments.contains {
             if case .uploading = $0.status { return true }
@@ -57,6 +312,22 @@ extension AppState {
         }
         if uploading {
             showToast("请等待附件上传完成")
+            return
+        }
+
+        let hasFailed = pendingAttachments.contains {
+            if case .failed = $0.status { return true }
+            return false
+        }
+        if hasFailed {
+            showToast("有附件上传失败，请点击「重试」或移除后再发送", isError: true)
+            return
+        }
+
+        guard !raw.isEmpty || !readyAttachmentIds().isEmpty else { return }
+
+        if isActiveTopicBoundToOfflineDevice {
+            showToast("目标设备离线，无法发送。可在云端继续新对话。", isError: true)
             return
         }
 
@@ -77,7 +348,34 @@ extension AppState {
         let fileIds = readyAttachmentIds()
         let attachmentsSnapshot = pendingAttachments
         let hints = oneShotToolHints
-        let finalPrompt = raw
+        let finalPrompt = raw.isEmpty ? "请分析附件内容" : raw
+
+        var optimisticImages: [MessageImageItem] = []
+        var optimisticFiles: [MessageFileItem] = []
+        var stagedURLsToClean: [URL] = []
+        let serverBase = currentServerURL
+        for item in attachmentsSnapshot {
+            if let localURL = item.localFileURL {
+                stagedURLsToClean.append(localURL)
+            }
+            guard case .ready(let fileId, let remoteUrl) = item.status else { continue }
+            if item.isImage {
+                if AuthenticatedImageCache.shared.image(forKey: "file:\(fileId)") == nil,
+                   let thumb = item.thumbnailData,
+                   let uiImg = UIImage(data: thumb) {
+                    Self.storeImageInCache(uiImg, fileId: fileId, remoteUrl: remoteUrl, serverBaseURL: serverBase)
+                }
+                optimisticImages.append(MessageImageItem(id: fileId, url: "/f/\(fileId)", alt: item.filename))
+            } else {
+                optimisticFiles.append(MessageFileItem(
+                    id: fileId,
+                    name: item.filename,
+                    url: remoteUrl ?? "/f/\(fileId)",
+                    fileType: item.mimeType,
+                    size: item.byteSize
+                ))
+            }
+        }
 
         composerText = ""
         pendingAttachments = []
@@ -94,7 +392,10 @@ extension AppState {
             toolHints: hints,
             parentMessageId: nil,
             steer: isSteer,
-            restoreDraftOnFailure: (raw, attachmentsSnapshot)
+            restoreDraftOnFailure: (raw, attachmentsSnapshot),
+            optimisticImages: optimisticImages,
+            optimisticFiles: optimisticFiles,
+            stagedURLsToCleanOnSuccess: stagedURLsToClean
         )
     }
 
@@ -240,7 +541,7 @@ extension AppState {
             return
         }
 
-        // 保存并重新发送: advance activeBranchIndex, hide old reply while streaming, sync model if changed
+        // 保存并重新发送: advance activeBranchIndex, hide old reply while streaming (startAgentRun enforces model sync)
         let nextBranchIdx = preparePendingBranch(forUserMessageId: msgId, topicId: tid)
         try? await api.updateMessageMetadata(
             id: msgId,
@@ -248,10 +549,6 @@ extension AppState {
             agentId: agentId,
             topicId: tid
         )
-        if let model = activeModel,
-           (activeTopic?.model != model.id || activeTopic?.provider != model.providerId) {
-            try? await api.updateTopicModel(id: tid, model: model.id, provider: model.providerId)
-        }
         cancelEditingMessage()
         hapticSendNonce &+= 1
         await startAgentRun(
@@ -304,9 +601,18 @@ extension AppState {
         overrideDeviceId: String? = nil,
         overrideProjectId: String? = nil,
         requireDevice: Bool = false,
-        restoreDraftOnFailure: (String, [PendingAttachment])? = nil
+        restoreDraftOnFailure: (String, [PendingAttachment])? = nil,
+        optimisticImages: [MessageImageItem] = [],
+        optimisticFiles: [MessageFileItem] = [],
+        stagedURLsToCleanOnSuccess: [URL] = []
     ) async {
         let visiblePrompt = displayPrompt ?? prompt
+        let runModel = activeModel
+        let runModelId = runModel?.id
+        let runProviderId = runModel?.providerId ?? ""
+        let runEffort = activeReasoningEffort
+        let runModelSupportsEffort = runModel?.isDirectFlagship ?? false
+
         var agentId = (topicId.flatMap { tid in topics.first(where: { $0.id == tid })?.agentId })
             ?? (activeAgentId.isEmpty ? (agents.first(where: { $0.slug == "inbox" })?.id ?? agents.first?.id ?? "") : activeAgentId)
         if agentId.isEmpty {
@@ -325,7 +631,10 @@ extension AppState {
 
         let isNewTopic = (topicId == nil)
         var currentKey = topicId ?? "draft-\(UUID().uuidString)"
-        let placeholder = isNewTopic ? TopicNaming.placeholderTitle(from: visiblePrompt) : nil
+        let titleSeed = visiblePrompt.isEmpty
+            ? (optimisticFiles.first?.name ?? optimisticImages.first?.alt ?? prompt)
+            : visiblePrompt
+        let placeholder = isNewTopic ? TopicNaming.placeholderTitle(from: titleSeed) : nil
         let targetDeviceId = overrideDeviceId ?? (isNewTopic ? selectedDeviceId : activeTopic?.metadata?.effectiveDeviceId)
         let targetProjectId = overrideProjectId ?? (isNewTopic ? selectedProjectId : activeTopic?.projectId)
         let targetDirId = targetProjectId.flatMap { workingDirsByProject[$0]?.first?.id }
@@ -343,13 +652,24 @@ extension AppState {
             autoEnabled: true
         )
 
+        var optimisticLocalMessageId: String?
         if steer, let tid = topicId {
             // Appending steer message without destroying existing stream
-            appendOptimisticUserMessage(prompt: visiblePrompt, topicId: tid)
+            optimisticLocalMessageId = appendOptimisticUserMessage(
+                prompt: visiblePrompt,
+                topicId: tid,
+                images: optimisticImages,
+                files: optimisticFiles
+            )
         } else {
             // NEVER append optimistic user message when branching/editing/regenerating (parentMessageId != nil)!
             if let tid = topicId, parentMessageId == nil {
-                appendOptimisticUserMessage(prompt: visiblePrompt, topicId: tid)
+                optimisticLocalMessageId = appendOptimisticUserMessage(
+                    prompt: visiblePrompt,
+                    topicId: tid,
+                    images: optimisticImages,
+                    files: optimisticFiles
+                )
             } else if topicId == nil {
                 activeDraftKey = currentKey
             }
@@ -358,14 +678,17 @@ extension AppState {
                 operationId: "",
                 topicId: topicId ?? "",
                 agentId: agentId,
-                model: activeModel?.id,
+                model: runModelId,
                 promptPreview: visiblePrompt,
                 placeholderTitle: placeholder,
                 branchParentId: parentMessageId,
                 status: .connecting,
                 deviceId: targetDeviceId,
                 projectId: targetProjectId,
-                startedAt: Date()
+                startedAt: Date(),
+                optimisticImages: optimisticImages,
+                optimisticFiles: optimisticFiles,
+                isSettling: false
             )
             liveRuns[currentKey] = runState
             updateClockState()
@@ -388,42 +711,73 @@ extension AppState {
         )
 
         let taskKey = currentKey
-        let syncModelId = activeModel?.id
-        let syncProviderId = activeModel?.providerId
-        let syncEffort = activeReasoningEffort
+        let capturedOptimisticMsgId = optimisticLocalMessageId
         let task = Task { [weak self] in
             guard let self else { return }
+            var didStartRemoteRun = false
             do {
-                if let agObj = self.agents.first(where: { $0.id == agentId }) {
+                // Ensure any pending selectModel write finishes before validating server state.
+                await self.modelSyncTask?.value
+                try Task.checkCancellation()
+
+                if let runModelId, !runModelId.isEmpty {
+                    let desiredRef = ModelRef(model: runModelId, provider: runProviderId)
+                    if !isNewTopic, let tid = topicId, !tid.hasPrefix("draft-") {
+                        if self.confirmedTopicModels[tid] != desiredRef {
+                            try await self.api.updateTopicModel(id: tid, model: runModelId, provider: runProviderId)
+                            try Task.checkCancellation()
+                            self.confirmedTopicModels[tid] = desiredRef
+                            self.protectedTopicModelUntil[tid] = (desiredRef, Date().addingTimeInterval(25))
+                            if let idx = self.topics.firstIndex(where: { $0.id == tid }) {
+                                self.topics[idx].model = runModelId
+                                self.topics[idx].provider = runProviderId
+                            }
+                        }
+                    }
+
+                    let agObj = self.agents.first(where: { $0.id == agentId })
                     let curEnabled: Bool = {
-                        if case .object(let cfg) = agObj.chatConfig { return cfg["enableReasoningEffort"]?.boolValue ?? false }
+                        if case .object(let cfg) = agObj?.chatConfig { return cfg["enableReasoningEffort"]?.boolValue ?? false }
                         return false
                     }()
                     let curVal: String? = {
-                        if case .object(let p) = agObj.params { return p["reasoning_effort"]?.stringValue }
+                        if case .object(let p) = agObj?.params { return p["reasoning_effort"]?.stringValue }
                         return nil
                     }()
-                    let desiredEnabled = (self.activeModel?.isDirectFlagship ?? false) && syncEffort != .auto
-                    let needsSync = agObj.chatConfig == nil
+                    let desiredEnabled = runModelSupportsEffort && runEffort != .auto
+                    let needsEffortSync = agObj?.chatConfig == nil
                         || curEnabled != desiredEnabled
-                        || (desiredEnabled && curVal != syncEffort.rawValue)
-                    if needsSync {
-                        await self.syncAgentModelAndEffort(
+                        || (desiredEnabled && curVal != runEffort.rawValue)
+                    let needsAgentModelSync = isNewTopic || self.confirmedAgentModels[agentId] != desiredRef
+
+                    if needsAgentModelSync || needsEffortSync {
+                        try await self.syncAgentModelAndEffort(
                             agentId: agentId,
-                            modelId: syncModelId,
-                            providerId: syncProviderId,
-                            effort: syncEffort,
-                            updateModel: false
+                            modelId: runModelId,
+                            providerId: runProviderId,
+                            effort: runEffort,
+                            updateModel: needsAgentModelSync
                         )
+                        try Task.checkCancellation()
                     }
                 }
+
                 let response = try await self.api.execAgent(request)
+                didStartRemoteRun = true
                 let resolvedTopicId = response.topicId
                 let opId = response.operationId
+
+                if !stagedURLsToCleanOnSuccess.isEmpty {
+                    let urls = stagedURLsToCleanOnSuccess
+                    Task.detached(priority: .utility) {
+                        for u in urls { FileTransferService.removeStagedFile(at: u) }
+                    }
+                }
 
                 // Check if user aborted the draft while execAgent was in flight!
                 if isNewTopic && (self.cancelledDraftKeys.contains(taskKey) || Task.isCancelled) {
                     self.cancelledDraftKeys.remove(taskKey)
+                    self.selectedModelOverrideByTopic.removeValue(forKey: taskKey)
                     self.liveRuns.removeValue(forKey: taskKey)
                     self.execTasks.removeValue(forKey: taskKey)
                     if self.activeDraftKey == taskKey { self.activeDraftKey = nil }
@@ -434,6 +788,14 @@ extension AppState {
 
                 // Atomic draft -> real topicId migration
                 if isNewTopic && currentKey != resolvedTopicId {
+                    if let runModelId, !runModelId.isEmpty {
+                        let initialRef = ModelRef(model: runModelId, provider: runProviderId)
+                        self.confirmedTopicModels[resolvedTopicId] = initialRef
+                    }
+                    let draftOverride = self.selectedModelOverrideByTopic.removeValue(forKey: currentKey)
+                    let effectiveModelId = draftOverride?.model ?? runModelId
+                    let effectiveProviderId = draftOverride?.provider ?? runProviderId
+
                     if var run = self.liveRuns.removeValue(forKey: currentKey) {
                         run.runKey = resolvedTopicId
                         run.topicId = resolvedTopicId
@@ -457,8 +819,8 @@ extension AppState {
                         projectId: targetProjectId,
                         projectWorkingDirectoryId: targetDirId,
                         status: .running,
-                        model: self.activeModel?.id,
-                        provider: self.activeModel?.providerId,
+                        model: effectiveModelId,
+                        provider: effectiveProviderId.isEmpty ? nil : effectiveProviderId,
                         createdAt: Date(),
                         updatedAt: Date(),
                         metadata: TopicMetadata(
@@ -473,7 +835,28 @@ extension AppState {
                     if let placeholder, !placeholder.isEmpty {
                         self.protectedTitleUntil[resolvedTopicId] = (placeholder, Date().addingTimeInterval(20))
                     }
-                    self.appendOptimisticUserMessage(prompt: visiblePrompt, topicId: resolvedTopicId)
+                    if let draftOverride {
+                        self.selectedModelOverrideByTopic[resolvedTopicId] = draftOverride
+                        self.protectedTopicModelUntil[resolvedTopicId] = (draftOverride, Date().addingTimeInterval(25))
+                        if draftOverride.model != runModelId || draftOverride.provider != runProviderId {
+                            Task { [weak self] in
+                                guard let self else { return }
+                                if (try? await self.api.updateTopicModel(
+                                    id: resolvedTopicId,
+                                    model: draftOverride.model,
+                                    provider: draftOverride.provider
+                                )) != nil {
+                                    self.confirmedTopicModels[resolvedTopicId] = draftOverride
+                                }
+                            }
+                        }
+                    }
+                    _ = self.appendOptimisticUserMessage(
+                        prompt: visiblePrompt,
+                        topicId: resolvedTopicId,
+                        images: optimisticImages,
+                        files: optimisticFiles
+                    )
                     currentKey = resolvedTopicId
                     self.persistTopics()
                 } else {
@@ -512,27 +895,45 @@ extension AppState {
                 self.updateClockState()
             } catch is CancellationError {
                 self.execTasks.removeValue(forKey: currentKey)
+                if !didStartRemoteRun, let tid = topicId, let localId = capturedOptimisticMsgId {
+                    self.removeLocalMessage(id: localId, inTopicId: tid)
+                }
                 if isNewTopic {
                     self.cancelledDraftKeys.insert(taskKey)
+                    self.selectedModelOverrideByTopic.removeValue(forKey: taskKey)
                 }
                 self.liveRuns.removeValue(forKey: currentKey)
                 if self.activeDraftKey == taskKey { self.activeDraftKey = nil }
                 self.updateClockState()
             } catch let err as APIError where err.isUnauthorized {
                 self.execTasks.removeValue(forKey: currentKey)
+                if !didStartRemoteRun, let tid = topicId, let localId = capturedOptimisticMsgId {
+                    self.removeLocalMessage(id: localId, inTopicId: tid)
+                }
+                self.liveRuns.removeValue(forKey: currentKey)
                 self.handleUnauthorized(err)
             } catch {
                 self.execTasks.removeValue(forKey: currentKey)
                 self.pendingBranchParentIds.removeValue(forKey: currentKey)
-                if var run = self.liveRuns[currentKey] {
-                    run.status = .error
-                    run.errorMessage = SignInErrorFormatter.describe(error: error)
-                    run.completedAt = Date()
-                    self.liveRuns[currentKey] = run
-                }
-                if !currentKey.hasPrefix("draft-"),
-                   let idx = self.topics.firstIndex(where: { $0.id == currentKey }) {
-                    self.topics[idx].status = .failed
+                if !didStartRemoteRun {
+                    if let tid = topicId, let localId = capturedOptimisticMsgId {
+                        self.removeLocalMessage(id: localId, inTopicId: tid)
+                    }
+                    self.liveRuns.removeValue(forKey: currentKey)
+                    if isNewTopic && self.activeDraftKey == taskKey {
+                        self.activeDraftKey = nil
+                    }
+                } else {
+                    if var run = self.liveRuns[currentKey] {
+                        run.status = .error
+                        run.errorMessage = SignInErrorFormatter.describe(error: error)
+                        run.completedAt = Date()
+                        self.liveRuns[currentKey] = run
+                    }
+                    if !currentKey.hasPrefix("draft-"),
+                       let idx = self.topics.firstIndex(where: { $0.id == currentKey }) {
+                        self.topics[idx].status = .failed
+                    }
                 }
                 if let restore = restoreDraftOnFailure,
                    self.composerText.isEmpty && self.pendingAttachments.isEmpty {
@@ -548,7 +949,7 @@ extension AppState {
     }
 
     func attachToExistingOperation(topicId: String, operationId: String) {
-        guard !operationId.isEmpty else { return }
+        guard !operationId.isEmpty, !settledOperationIds.contains(operationId) else { return }
         if streamClients[topicId] != nil { return }
         let topic = topics.first(where: { $0.id == topicId })
         liveRuns[topicId] = LiveRunState(
@@ -573,6 +974,7 @@ extension AppState {
                   topic.status == .running || topic.status == .waitingForHuman,
                   let opId = topic.metadata?.runningOperation?.operationId,
                   !opId.isEmpty,
+                  !settledOperationIds.contains(opId),
                   liveRuns[topic.id] == nil else { continue }
             if topic.status == .waitingForHuman {
                 Task { await fetchInterventions(operationId: opId) }
@@ -584,6 +986,10 @@ extension AppState {
     }
 
     private func startGatewayStream(topicId: String, operationId: String, initialToken: String?) {
+        nextStreamGeneration &+= 1
+        let generation = nextStreamGeneration
+        streamGenerations[topicId] = generation
+
         streamTasks[topicId]?.cancel()
         if let oldClient = streamClients[topicId] {
             Task { await oldClient.stop() }
@@ -595,28 +1001,66 @@ extension AppState {
             topicId: topicId,
             initialToken: initialToken,
             api: api,
-            urlSession: trpc.urlSession
+            urlSession: trpc.wsSession
         )
         streamClients[topicId] = client
 
         streamTasks[topicId] = Task { [weak self] in
             let stream = await client.start()
             for await event in stream {
-                guard !Task.isCancelled, let self else { break }
+                guard !Task.isCancelled, let self, self.streamGenerations[topicId] == generation else { break }
                 self.handleStreamEvent(event, topicId: topicId, operationId: operationId)
             }
-            guard let self else { return }
+            guard let self, self.streamGenerations[topicId] == generation else { return }
             self.flushStreamBuffers(for: topicId)
             self.streamClients.removeValue(forKey: topicId)
             self.streamTasks.removeValue(forKey: topicId)
+
+            // Reconcile if the stream ended unexpectedly while the run still appears active.
+            if !Task.isCancelled,
+               let run = self.liveRuns[topicId],
+               run.operationId == operationId,
+               !run.isSettling,
+               (run.status == .running || run.status == .connecting) {
+                await self.reconcileEndedStream(topicId: topicId, operationId: operationId, generation: generation)
+            }
             self.updateClockState()
+        }
+    }
+
+    private func reconcileEndedStream(topicId: String, operationId: String, generation: UInt64) async {
+        guard !operationId.isEmpty, streamGenerations[topicId] == generation else { return }
+        do {
+            guard let status = try await api.getOperationStatus(operationId: operationId) else {
+                guard streamGenerations[topicId] == generation else { return }
+                handleStreamEvent(.completed(reason: "completed"), topicId: topicId, operationId: operationId)
+                return
+            }
+            guard streamGenerations[topicId] == generation else { return }
+            var parser = GatewayStreamParser(operationId: operationId)
+            let output = parser.evaluateOperationStatus(status)
+            for event in output.events {
+                handleStreamEvent(event, topicId: topicId, operationId: operationId)
+            }
+            if output.action == nil,
+               let run = liveRuns[topicId],
+               !run.isSettling,
+               (run.status == .running || run.status == .connecting),
+               streamClients[topicId] == nil {
+                startGatewayStream(topicId: topicId, operationId: operationId, initialToken: nil)
+            }
+        } catch let err as APIError where err.isUnauthorized {
+            handleUnauthorized(err)
+        } catch {
+            guard streamGenerations[topicId] == generation else { return }
+            await loadMessages(forTopicId: topicId, forceRemote: true)
         }
     }
 
     private func scheduleStreamFlush(for topicId: String) {
         if streamFlushTasks[topicId] != nil { return }
         streamFlushTasks[topicId] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(70))
+            try? await Task.sleep(for: .milliseconds(90))
             guard !Task.isCancelled, let self else { return }
             self.flushStreamBuffers(for: topicId)
         }
@@ -690,6 +1134,11 @@ extension AppState {
             }
         case .syncNeeded:
             flushStreamBuffers(for: topicId)
+            let now = Date()
+            if let last = lastSyncNeededAt[topicId], now.timeIntervalSince(last) < 1.2 {
+                return
+            }
+            lastSyncNeededAt[topicId] = now
             Task { await loadMessages(forTopicId: topicId, forceRemote: true) }
         case .needsHumanInput:
             flushStreamBuffers(for: topicId)
@@ -712,12 +1161,26 @@ extension AppState {
             updateClockState()
         case .completed(let reason):
             flushStreamBuffers(for: topicId)
+            if !operationId.isEmpty {
+                settledOperationIds.insert(operationId)
+            }
             let isInterrupted = reason.lowercased().contains("interrupt") || reason.lowercased().contains("cancel")
             let isViewing = (activeTopicId == topicId && isSceneActive)
+            let streamedTextSnapshot = liveRuns[topicId]?.streamingText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let streamedReasoningSnapshot = liveRuns[topicId]?.streamingReasoning.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let streamedToolsCount = liveRuns[topicId]?.activeTools.count ?? 0
+            let expectedAssistantId = liveRuns[topicId]?.assistantMessageId
+            let expectedBranchParent = liveRuns[topicId]?.branchParentId
+            let runStartedAt = liveRuns[topicId]?.startedAt ?? Date()
+            let runModelId = liveRuns[topicId]?.model
+            let runAgentId = liveRuns[topicId]?.agentId
+
             if var run = liveRuns[topicId] {
                 if isInterrupted {
                     run.status = .interrupted
                 }
+                // Stop spinner immediately while keeping streamed text visible during DB handoff.
+                run.isSettling = true
                 run.completedAt = Date()
                 liveRuns[topicId] = run
             }
@@ -725,51 +1188,106 @@ extension AppState {
             if let idx = topics.firstIndex(where: { $0.id == topicId }) {
                 topics[idx].status = isInterrupted ? .active : (isViewing ? .active : .unread)
                 topics[idx].updatedAt = Date()
+                var meta = topics[idx].metadata ?? TopicMetadata()
+                meta.runningOperation = nil
+                if !operationId.isEmpty {
+                    meta.lastSettledOperationId = operationId
+                }
+                topics[idx].metadata = meta
             }
             persistTopics()
+            updateClockState()
+
+            if isViewing && !isInterrupted {
+                Task { [weak self] in
+                    try? await self?.api.markTopicRead(id: topicId)
+                }
+            }
+
             let title = topics.first(where: { $0.id == topicId })?.displayTitle ?? "对话"
-            let expectedAssistantId = liveRuns[topicId]?.assistantMessageId
-            let expectedBranchParent = liveRuns[topicId]?.branchParentId
-            let priorMessageCount = (messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }.count
-            let runStartedAt = liveRuns[topicId]?.startedAt ?? Date()
-            Task { [weak self] in
+            completionTasks[topicId]?.cancel()
+            completionTasks[topicId] = Task { [weak self] in
                 guard let self else { return }
-                let delaysMs: [UInt64] = [0, 350, 500, 700, 1000, 1300, 1600, 2000]
+                let delaysMs: [UInt64] = [0, 250, 450, 750, 1100, 1500]
+                var foundReply = isInterrupted
                 for delay in delaysMs {
+                    if Task.isCancelled { return }
                     if delay > 0 {
                         try? await Task.sleep(for: .milliseconds(delay))
+                        if Task.isCancelled { return }
                     }
                     await self.loadMessages(forTopicId: topicId, forceRemote: true)
-                    let persisted = (self.messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }
+                    if isInterrupted {
+                        foundReply = true
+                        break
+                    }
+                    let rawPersisted = (self.messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }
+                    var flatPersisted: [ChatMessage] = []
+                    for msg in rawPersisted {
+                        flatPersisted.append(msg)
+                        if !msg.children.isEmpty {
+                            flatPersisted.append(contentsOf: msg.children)
+                        }
+                    }
+                    let isMeaningful: (ChatMessage) -> Bool = { m in
+                        let trimmed = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasText = !trimmed.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmed)
+                        return hasText || !m.tools.isEmpty || m.errorMessage != nil
+                    }
                     let hasExpectedId = expectedAssistantId.map { eid in
-                        persisted.contains { $0.id == eid && (!($0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || !$0.tools.isEmpty || $0.errorMessage != nil) }
+                        flatPersisted.contains { $0.id == eid && isMeaningful($0) }
                     } ?? false
-                    let hasNewAssistant = persisted.count > priorMessageCount && persisted.contains {
-                        $0.role == "assistant"
+                    let hasNewAssistant = flatPersisted.contains {
+                        ($0.role == "assistant" || $0.role == "assistantGroup")
                             && ($0.createdAt ?? $0.updatedAt ?? .distantPast) >= runStartedAt.addingTimeInterval(-5)
-                            && (!MessageNormalizer.isLoadingPlaceholder($0.content) || !$0.tools.isEmpty || $0.errorMessage != nil)
+                            && isMeaningful($0)
                     }
                     let hasNewBranchChild = expectedBranchParent.map { pid in
-                        persisted.contains { $0.parentId == pid && $0.role == "assistant" && !MessageNormalizer.isLoadingPlaceholder($0.content) }
+                        flatPersisted.contains { $0.parentId == pid && $0.role == "assistant" && isMeaningful($0) }
                     } ?? false
-                    if hasExpectedId || hasNewAssistant || hasNewBranchChild || isInterrupted {
+                    if hasExpectedId || hasNewAssistant || hasNewBranchChild {
+                        foundReply = true
                         break
                     }
                 }
-                // Only clear state if no newer run replaced this operation in the meantime
-                let isSameRun = self.liveRuns[topicId] == nil || self.liveRuns[topicId]?.operationId == operationId || self.liveRuns[topicId]?.operationId.isEmpty == true
+                guard !Task.isCancelled else { return }
+                let isSameRun = self.liveRuns[topicId] == nil
+                    || self.liveRuns[topicId]?.operationId == operationId
+                    || self.liveRuns[topicId]?.operationId.isEmpty == true
                 if isSameRun {
+                    if !foundReply && !isInterrupted && (!streamedTextSnapshot.isEmpty || streamedToolsCount > 0) {
+                        self.patchFallbackAssistantMessage(
+                            topicId: topicId,
+                            operationId: operationId,
+                            expectedAssistantId: expectedAssistantId,
+                            branchParentId: expectedBranchParent,
+                            content: streamedTextSnapshot,
+                            reasoning: streamedReasoningSnapshot.isEmpty ? nil : streamedReasoningSnapshot,
+                            model: runModelId,
+                            agentId: runAgentId
+                        )
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(3))
+                            guard !Task.isCancelled, let self else { return }
+                            await self.loadMessages(forTopicId: topicId, forceRemote: true)
+                        }
+                    }
                     self.pendingBranchParentIds.removeValue(forKey: topicId)
-                    if isViewing && !isInterrupted {
-                        try? await self.api.markTopicRead(id: topicId)
+                    let currentlyViewing = (self.activeTopicId == topicId)
+                    if currentlyViewing || isInterrupted {
                         self.liveRuns.removeValue(forKey: topicId)
-                    } else if isInterrupted {
-                        self.liveRuns.removeValue(forKey: topicId)
+                        if currentlyViewing && !isViewing && !isInterrupted {
+                            Task { [weak self] in
+                                try? await self?.api.markTopicRead(id: topicId)
+                            }
+                        }
                     } else if var finished = self.liveRuns[topicId] {
                         finished.status = .completed
+                        finished.isSettling = false
                         self.liveRuns[topicId] = finished
                     }
                 }
+                self.completionTasks.removeValue(forKey: topicId)
                 self.updateClockState()
             }
             if !isInterrupted {
@@ -781,9 +1299,13 @@ extension AppState {
             }
         case .failed(let message):
             flushStreamBuffers(for: topicId)
+            if !operationId.isEmpty {
+                settledOperationIds.insert(operationId)
+            }
             pendingBranchParentIds.removeValue(forKey: topicId)
             if var run = liveRuns[topicId] {
                 run.status = .error
+                run.isSettling = false
                 run.errorMessage = message
                 run.completedAt = Date()
                 liveRuns[topicId] = run
@@ -791,6 +1313,9 @@ extension AppState {
             if let idx = topics.firstIndex(where: { $0.id == topicId }) {
                 topics[idx].status = .failed
                 topics[idx].updatedAt = Date()
+                var meta = topics[idx].metadata ?? TopicMetadata()
+                meta.runningOperation = nil
+                topics[idx].metadata = meta
             }
             persistTopics()
             hapticErrorNonce &+= 1
@@ -817,6 +1342,12 @@ extension AppState {
         }
 
         let opId = liveRuns[key]?.operationId ?? topics.first(where: { $0.id == key })?.metadata?.runningOperation?.operationId
+        if let opId, !opId.isEmpty {
+            settledOperationIds.insert(opId)
+        }
+        nextStreamGeneration &+= 1
+        streamGenerations[key] = nextStreamGeneration
+        completionTasks.removeValue(forKey: key)?.cancel()
         clearStreamBuffers(for: key)
         streamTasks[key]?.cancel()
         streamTasks.removeValue(forKey: key)
@@ -829,6 +1360,9 @@ extension AppState {
         pendingBranchParentIds.removeValue(forKey: key)
         if let idx = topics.firstIndex(where: { $0.id == key }) {
             topics[idx].status = .active
+            var meta = topics[idx].metadata ?? TopicMetadata()
+            meta.runningOperation = nil
+            topics[idx].metadata = meta
         }
         updateClockState()
 
@@ -843,6 +1377,9 @@ extension AppState {
     func stopAllLiveRuns() {
         for (_, task) in streamFlushTasks { task.cancel() }
         streamFlushTasks.removeAll()
+        for (_, task) in completionTasks { task.cancel() }
+        completionTasks.removeAll()
+        streamGenerations.removeAll()
         pendingStreamText.removeAll()
         pendingStreamReasoning.removeAll()
         for (_, task) in execTasks { task.cancel() }
@@ -952,7 +1489,13 @@ extension AppState {
         }
     }
 
-    private func appendOptimisticUserMessage(prompt: String, topicId: String) {
+    @discardableResult
+    private func appendOptimisticUserMessage(
+        prompt: String,
+        topicId: String,
+        images: [MessageImageItem] = [],
+        files: [MessageFileItem] = []
+    ) -> String {
         var current = messagesByTopic[topicId] ?? []
         let activeTurns = MessageNormalizer.normalize(
             current,
@@ -962,15 +1505,62 @@ extension AppState {
         let tailParentId = activeTurns.last?.sourceMessageIds.last
             ?? activeTurns.last?.id
             ?? current.last(where: { $0.role != "tool" })?.id
+        let localId = "local-\(UUID().uuidString)"
         let optimistic = ChatMessage(
-            id: "local-\(UUID().uuidString)",
+            id: localId,
             role: "user",
             content: prompt,
             createdAt: Date(),
             parentId: tailParentId,
-            topicId: topicId
+            topicId: topicId,
+            imageList: images,
+            fileList: files
         )
         current.append(optimistic)
+        storeMessagesInMemory(current, forTopicId: topicId)
+        return localId
+    }
+
+    private func removeLocalMessage(id: String, inTopicId topicId: String) {
+        guard var current = messagesByTopic[topicId] else { return }
+        let before = current.count
+        current.removeAll { $0.id == id }
+        if current.count != before {
+            storeMessagesInMemory(current, forTopicId: topicId)
+        }
+    }
+
+    private func patchFallbackAssistantMessage(
+        topicId: String,
+        operationId: String,
+        expectedAssistantId: String?,
+        branchParentId: String?,
+        content: String,
+        reasoning: String?,
+        model: String?,
+        agentId: String?
+    ) {
+        var current = messagesByTopic[topicId] ?? []
+        if let eid = expectedAssistantId, let idx = current.firstIndex(where: { $0.id == eid }) {
+            current[idx].content = content
+            if let reasoning { current[idx].reasoning = MessageReasoning(content: reasoning) }
+            storeMessagesInMemory(current, forTopicId: topicId)
+            return
+        }
+        let parentId = branchParentId ?? current.last(where: { $0.role == "user" })?.id ?? current.last?.id
+        let fallbackId = expectedAssistantId?.isEmpty == false ? expectedAssistantId! : "local-assistant-\(operationId)"
+        let fallback = ChatMessage(
+            id: fallbackId,
+            role: "assistant",
+            content: content,
+            createdAt: Date(),
+            model: model,
+            parentId: parentId,
+            topicId: topicId,
+            agentId: agentId,
+            reasoning: reasoning.map { MessageReasoning(content: $0) }
+        )
+        current.append(fallback)
         storeMessagesInMemory(current, forTopicId: topicId)
     }
 

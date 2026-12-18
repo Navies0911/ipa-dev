@@ -47,7 +47,7 @@ enum TopicGrouping {
             if run.status == .waitingForHuman {
                 return .attention
             }
-            if run.status == .connecting || run.status == .running {
+            if !run.isSettling && (run.status == .connecting || run.status == .running) {
                 return .running
             }
         }

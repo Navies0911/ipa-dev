@@ -156,7 +156,13 @@ struct ComposerView: View {
     }
 
     private func attachmentChip(_ item: PendingAttachment) -> some View {
-        ZStack(alignment: .topTrailing) {
+        let isFailed: Bool = {
+            if case .failed = item.status { return true }
+            return false
+        }()
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        return ZStack(alignment: .topTrailing) {
             HStack(spacing: 6) {
                 if let thumb = item.thumbnailData, let uiImg = UIImage(data: thumb) {
                     Image(uiImage: uiImg)
@@ -165,9 +171,9 @@ struct ComposerView: View {
                         .frame(width: 34, height: 34)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 } else {
-                    Image(systemName: "doc.fill")
+                    Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (item.isImage ? "photo" : "doc.fill"))
                         .font(.system(size: 16))
-                        .foregroundStyle(theme.textSecondary)
+                        .foregroundStyle(isFailed ? theme.statusError : theme.textSecondary)
                         .frame(width: 30, height: 34)
                 }
                 VStack(alignment: .leading, spacing: 1) {
@@ -178,10 +184,39 @@ struct ComposerView: View {
                         .frame(maxWidth: 110, alignment: .leading)
                     attachmentStatusText(item.status, byteSize: item.byteSize)
                 }
+                if isFailed {
+                    Button {
+                        appState.retryPendingAttachment(item.id)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("重试")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(theme.statusError)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(theme.bgElevated.opacity(0.9), in: Capsule())
+                    }
+                    .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                    .accessibilityLabel("重试上传 \(item.filename)")
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(isFailed ? theme.statusErrorBg : theme.bgTile, in: shape)
+            .overlay {
+                if isFailed {
+                    shape.strokeBorder(theme.statusError.opacity(0.35), lineWidth: OCMetrics.hairline)
+                }
+            }
+            .contentShape(shape)
+            .onTapGesture {
+                if isFailed {
+                    appState.retryPendingAttachment(item.id)
+                }
+            }
 
             Button {
                 appState.removePendingAttachment(item.id)
@@ -201,11 +236,12 @@ struct ComposerView: View {
     @ViewBuilder
     private func attachmentStatusText(_ status: AttachmentUploadStatus, byteSize: Int64) -> some View {
         switch status {
-        case .uploading:
+        case .uploading(let progress):
             HStack(spacing: 4) {
                 ProgressView().scaleEffect(0.55).frame(width: 10, height: 10)
-                Text("上传中…")
-                    .font(.system(size: 10.5))
+                let pct = Int(min(99, max(0, (progress * 100).rounded())))
+                Text(pct >= 2 ? "上传中 \(pct)%" : "准备中…")
+                    .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(theme.textMuted)
             }
         case .ready:
@@ -231,6 +267,19 @@ struct ComposerView: View {
             .font(.system(size: 16))
             .foregroundStyle(theme.textPrimary)
             .focused($isInputFocused)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    if isInputFocused {
+                        Spacer()
+                        Button {
+                            dismissKeyboard()
+                        } label: {
+                            Label("收起", systemImage: "keyboard.chevron.compact.down")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                    }
+                }
+            }
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 6)
@@ -253,6 +302,21 @@ struct ComposerView: View {
                     .fixedSize()
             }
             Spacer(minLength: 4)
+            if isInputFocused {
+                Button {
+                    dismissKeyboard()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(theme.bgTile, in: Circle())
+                }
+                .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                .fixedSize()
+                .transition(.scale(scale: 0.82).combined(with: .opacity))
+                .accessibilityLabel("收起键盘")
+            }
             dictationButton
                 .fixedSize()
             if showSteerSend {
@@ -268,23 +332,27 @@ struct ComposerView: View {
         .padding(.top, 2)
         .animation(OCMotion.popup, value: hasText)
         .animation(OCMotion.popup, value: showSteerSend)
+        .animation(OCMotion.popup, value: isInputFocused)
     }
 
     private var attachMenuButton: some View {
         Menu {
             Button {
+                dismissKeyboard()
                 isPhotoPickerPresented = true
             } label: {
                 Label("照片图库", systemImage: "photo.on.rectangle")
             }
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
+                    dismissKeyboard()
                     isCameraPresented = true
                 } label: {
                     Label("拍摄照片", systemImage: "camera")
                 }
             }
             Button {
+                dismissKeyboard()
                 isFileImporterPresented = true
             } label: {
                 Label("选择文件", systemImage: "doc")
@@ -304,6 +372,7 @@ struct ComposerView: View {
         let isMissing = !isLoading && appState.activeModel == nil
 
         return Button {
+            dismissKeyboard()
             if isMissing {
                 Task { await appState.refreshModels() }
             } else {
@@ -353,6 +422,7 @@ struct ComposerView: View {
         return Menu {
             ForEach(model.supportedReasoningEfforts) { level in
                 Button {
+                    dismissKeyboard()
                     Task { await appState.setReasoningEffort(level) }
                 } label: {
                     if level == active {
@@ -460,26 +530,45 @@ struct ComposerView: View {
         appState.hapticSelectionNonce &+= 1
     }
 
+    private func dismissKeyboard() {
+        isInputFocused = false
+        dismissGlobalKeyboard()
+    }
+
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
         selectedPhotoItems = []
+        var failedCount = 0
         for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
-            let filename = "image-\(UUID().uuidString.prefix(8)).\(ext)"
-            appState.attachData(data, filename: filename, mimeType: mime)
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    failedCount += 1
+                    continue
+                }
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
+                let filename = "image-\(UUID().uuidString.prefix(8)).\(ext)"
+                appState.attachData(data, filename: filename, mimeType: mime)
+            } catch {
+                failedCount += 1
+            }
+        }
+        if failedCount > 0 {
+            appState.showToast("有 \(failedCount) 张照片读取失败，请重试", isError: true)
         }
     }
 
     private func handleImportedFiles(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result else { return }
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let filename = url.lastPathComponent
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            appState.attachData(data, filename: filename, mimeType: mime)
+        switch result {
+        case .success(let urls):
+            for url in urls {
+                let filename = url.lastPathComponent.isEmpty ? "file-\(UUID().uuidString.prefix(8))" : url.lastPathComponent
+                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                appState.attachFile(at: url, filename: filename, mimeType: mime)
+            }
+        case .failure(let error):
+            if (error as? CancellationError) == nil && (error as NSError).code != NSUserCancelledError {
+                appState.showToast("选择文件失败：\(error.localizedDescription)", isError: true)
+            }
         }
     }
 }

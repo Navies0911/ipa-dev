@@ -254,9 +254,28 @@ final class SuperJSONAndTRPCTests: XCTestCase {
     func testDefaultURLSessionConfigAndSetCookieMerge() throws {
         let store = SessionStore(keychain: KeychainStore(service: "test.service.config"))
         let client = TRPCClient(sessionStore: store)
-        XCTAssertEqual(client.urlSession.configuration.httpMaximumConnectionsPerHost, 2)
-        XCTAssertTrue(client.urlSession.configuration.waitsForConnectivity)
+        XCTAssertEqual(client.urlSession.configuration.httpMaximumConnectionsPerHost, 1)
+        XCTAssertFalse(client.urlSession.configuration.waitsForConnectivity)
         XCTAssertFalse(client.urlSession.configuration.httpShouldSetCookies)
+        XCTAssertEqual(client.wsSession.configuration.httpMaximumConnectionsPerHost, 6)
+        XCTAssertFalse(client.wsSession.configuration.waitsForConnectivity)
+
+        // Handshake errors get aggressive retry count; transient errors get standard retry count only when idempotent
+        XCTAssertTrue(TRPCClient.isHandshakeError(URLError(.secureConnectionFailed)))
+        XCTAssertTrue(TRPCClient.isHandshakeError(URLError(.cannotConnectToHost)))
+        XCTAssertFalse(TRPCClient.isHandshakeError(URLError(.networkConnectionLost)))
+        XCTAssertEqual(
+            TRPCClient.retryDelays(for: URLError(.secureConnectionFailed), isIdempotent: false).count,
+            TRPCClient.handshakeRetryDelaysSeconds.count
+        )
+        XCTAssertEqual(
+            TRPCClient.retryDelays(for: URLError(.networkConnectionLost), isIdempotent: true).count,
+            TRPCClient.transientRetryDelaysSeconds.count
+        )
+        XCTAssertEqual(
+            TRPCClient.retryDelays(for: URLError(.networkConnectionLost), isIdempotent: false).count,
+            0
+        )
 
         // Merged parser retains cookies even when a combined header contains Expires commas and extra attributes
         let url = try XCTUnwrap(URL(string: "https://your-lobehub.example.com/api/auth/sign-in/email"))

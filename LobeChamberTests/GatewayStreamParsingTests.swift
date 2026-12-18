@@ -136,4 +136,31 @@ final class GatewayStreamParsingTests: XCTestCase {
         XCTAssertEqual(done.events, [.completed(reason: "done")])
         XCTAssertEqual(done.action, .closeAndFinish)
     }
+
+    func testRuntimeEndErrorCanceledAndQuickPoll() {
+        var parser = GatewayStreamParser(operationId: "op_err")
+        let errEnd = parser.parseFrame(#"{"type":"agent_event","event":{"type":"agent_runtime_end","data":{"reason":"error","reasonDetail":"Request timed out."}}}"#)
+        XCTAssertEqual(errEnd.events, [.failed(message: "Request timed out.")])
+        XCTAssertEqual(errEnd.action, .closeAndFinish)
+
+        var cancelParser = GatewayStreamParser(operationId: "op_cancel")
+        let c1 = cancelParser.evaluateOperationStatus(
+            OperationStatusResponse(isCompleted: false, isActive: false, stateStatus: "canceled")
+        )
+        XCTAssertEqual(c1.events, [.completed(reason: "canceled")])
+        XCTAssertEqual(c1.action, .closeAndFinish)
+
+        let c2 = cancelParser.parseFrame(#"{"type":"status_change","status":"cancelled"}"#)
+        XCTAssertEqual(c2.events, [.completed(reason: "cancelled")])
+        XCTAssertEqual(c2.action, .closeAndFinish)
+
+        var stepParser = GatewayStreamParser(operationId: "op_step")
+        let finalStep = stepParser.parseFrame(#"{"type":"agent_event","event":{"type":"step_complete","data":{"nextStepScheduled":false,"phase":"execution_complete"}}}"#)
+        XCTAssertEqual(finalStep.events, [.syncNeeded])
+        XCTAssertEqual(finalStep.action, .scheduleQuickPoll)
+
+        let midStep = stepParser.parseFrame(#"{"type":"agent_event","event":{"type":"step_complete","data":{"nextStepScheduled":true,"phase":"tool_call"}}}"#)
+        XCTAssertEqual(midStep.events, [.syncNeeded])
+        XCTAssertNil(midStep.action)
+    }
 }

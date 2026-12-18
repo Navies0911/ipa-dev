@@ -23,6 +23,7 @@ struct RootShellView: View {
                     .zIndex(50)
             }
         }
+        .background(KeyboardDismissTapInstaller().allowsHitTesting(false))
         .animation(OCMotion.popup, value: appState.toast)
         .sheet(isPresented: $appState.isSearchPresented) {
             SearchSheetView(appState: appState)
@@ -297,5 +298,98 @@ struct RootShellView: View {
             .ocSurfaceFloating(cornerRadius: 16)
         }
         .buttonStyle(.plain)
+    }
+}
+
+@MainActor
+func dismissGlobalKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+/// Installs a non-cancelling tap recognizer on the host window so tapping anywhere outside
+/// editable text fields or native controls dismisses the keyboard without blocking buttons or scrolling.
+struct KeyboardDismissTapInstaller: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.attach(to: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var attachedWindow: UIWindow?
+        private var recognizer: UITapGestureRecognizer?
+
+        func attach(to window: UIWindow?) {
+            guard attachedWindow !== window else { return }
+            detach()
+            guard let window else { return }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            window.addGestureRecognizer(tap)
+            attachedWindow = window
+            recognizer = tap
+        }
+
+        func detach() {
+            if let tap = recognizer, let window = attachedWindow {
+                window.removeGestureRecognizer(tap)
+            }
+            recognizer = nil
+            attachedWindow = nil
+        }
+
+        @objc private func handleTap() {
+            attachedWindow?.endEditing(true)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let touchedView = touch.view else { return true }
+            if let attachedWindow, touchedView.window !== attachedWindow {
+                return false
+            }
+            var current: UIView? = touchedView
+            while let view = current {
+                if view is UITextField || view is UIControl {
+                    return false
+                }
+                if let textView = view as? UITextView, textView.isEditable {
+                    return false
+                }
+                current = view.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }

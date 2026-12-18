@@ -53,7 +53,7 @@ struct ChatScreenView: View {
     private var partitionedTurns: (display: [NormalizedTurn], suppressedLiveTurn: NormalizedTurn?) {
         let all = appState.activeNormalizedTurns
         guard let run = appState.activeLiveRun,
-              run.status == .connecting || run.status == .running || run.status == .waitingForHuman else {
+              run.isSettling || run.status == .connecting || run.status == .running || run.status == .waitingForHuman else {
             return (all, nil)
         }
 
@@ -208,26 +208,21 @@ struct ChatScreenView: View {
                 .accessibilityLabel("上下文用量")
 
                 Button {
-                    appState.openWorkspace()
+                    dismissGlobalKeyboard()
+                    appState.startNewChat()
                 } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: 18))
-                            .foregroundStyle(appState.isRightDrawerOpen ? theme.accentPrimary : theme.textSecondary)
-                        if appState.workspaceTargetDevice?.online == true {
-                            Circle()
-                                .fill(theme.statusCompleted)
-                                .frame(width: 6, height: 6)
-                                .offset(x: 2, y: -1)
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 17.5, weight: .regular))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("工作区")
+                .accessibilityLabel("新建对话")
 
-                overflowMenu
+                if let topic = appState.activeTopic {
+                    overflowMenu(for: topic)
+                }
             }
         }
     }
@@ -304,52 +299,45 @@ struct ChatScreenView: View {
         .buttonStyle(.plain)
     }
 
-    private var overflowMenu: some View {
+    private func overflowMenu(for topic: TopicItem) -> some View {
         Menu {
             Button {
-                appState.startNewChat()
+                Task { await appState.aiRenameTopic(topicId: topic.id) }
             } label: {
-                Label("新建对话", systemImage: "square.and.pencil")
+                Label("AI 智能命名", systemImage: "sparkles")
             }
-            if let topic = appState.activeTopic {
-                Button {
-                    Task { await appState.aiRenameTopic(topicId: topic.id) }
-                } label: {
-                    Label("AI 智能命名", systemImage: "sparkles")
-                }
-                Button {
-                    renameDraft = topic.title ?? ""
-                    isRenameAlertPresented = true
-                } label: {
-                    Label("重命名", systemImage: "pencil")
-                }
-                if !appState.projects.isEmpty {
-                    Menu {
-                        ForEach(appState.projects) { project in
-                            Button(project.name) {
-                                Task { await appState.assignTopic(topic.id, toProject: project.id) }
-                            }
+            Button {
+                renameDraft = topic.title ?? ""
+                isRenameAlertPresented = true
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            if !appState.projects.isEmpty {
+                Menu {
+                    ForEach(appState.projects) { project in
+                        Button(project.name) {
+                            Task { await appState.assignTopic(topic.id, toProject: project.id) }
                         }
-                    } label: {
-                        Label("关联到项目", systemImage: "folder")
                     }
-                }
-                if topic.status == .unread || topic.status == .completed {
-                    Button {
-                        Task { await appState.markTopicRead(topicId: topic.id) }
-                    } label: {
-                        Label("标记为已读", systemImage: "checkmark.circle")
-                    }
-                }
-                ShareLink(item: appState.exportActiveTopicMarkdown()) {
-                    Label("导出 Markdown", systemImage: "square.and.arrow.up")
-                }
-                Divider()
-                Button(role: .destructive) {
-                    isDeleteConfirmPresented = true
                 } label: {
-                    Label("删除对话", systemImage: "trash")
+                    Label("关联到项目", systemImage: "folder")
                 }
+            }
+            if topic.status == .unread || topic.status == .completed {
+                Button {
+                    Task { await appState.markTopicRead(topicId: topic.id) }
+                } label: {
+                    Label("标记为已读", systemImage: "checkmark.circle")
+                }
+            }
+            ShareLink(item: appState.exportActiveTopicMarkdown()) {
+                Label("导出 Markdown", systemImage: "square.and.arrow.up")
+            }
+            Divider()
+            Button(role: .destructive) {
+                isDeleteConfirmPresented = true
+            } label: {
+                Label("删除对话", systemImage: "trash")
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -474,7 +462,7 @@ struct ChatScreenView: View {
                                     }
                             }
                         }
-                        .scrollDismissesKeyboard(.interactively)
+                        .scrollDismissesKeyboard(.immediately)
                         .onChange(of: appState.scrollToBottomNonce) { _, _ in
                             scrollToBottom(proxy: proxy, animated: false)
                         }
@@ -718,6 +706,7 @@ private struct LiveRunSlotView: View {
     @Environment(\.appTheme) private var theme
 
     private func shouldRender(_ run: LiveRunState) -> Bool {
+        if run.isSettling { return true }
         switch run.status {
         case .connecting, .running, .waitingForHuman, .error:
             return true
@@ -753,7 +742,7 @@ private struct LiveRunSlotView: View {
     var body: some View {
         if let run = appState.activeLiveRun, shouldRender(run) {
             let tools = mergedTools(for: run)
-            let progressKey = "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(tools.count)|\(suppressedTurn?.content.count ?? 0)|\(run.status.rawValue)"
+            let progressKey = "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(tools.count)|\(suppressedTurn?.content.count ?? 0)|\(run.status.rawValue)|\(run.isSettling)"
             liveRunContent(run, mergedTools: tools)
                 .id("live-run-\(run.runKey)")
                 .onChange(of: progressKey) { _, _ in
@@ -785,7 +774,7 @@ private struct LiveRunSlotView: View {
         }()
         let trimmedStream = effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
         let showStreamMarkdown = !trimmedStream.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmedStream)
-        let isActive = (run.status == .running || run.status == .connecting)
+        let isActive = !run.isSettling && (run.status == .running || run.status == .connecting)
         let draftShape = UnevenRoundedRectangle(
             topLeadingRadius: 18,
             bottomLeadingRadius: 18,
@@ -793,19 +782,53 @@ private struct LiveRunSlotView: View {
             topTrailingRadius: 18,
             style: .continuous
         )
+        let hasDraftBubble = run.runKey.hasPrefix("draft-")
+            && (!run.promptPreview.isEmpty || !run.optimisticImages.isEmpty || !run.optimisticFiles.isEmpty)
 
         VStack(alignment: .leading, spacing: 10) {
-            if run.runKey.hasPrefix("draft-") && !run.promptPreview.isEmpty {
+            if hasDraftBubble {
                 HStack {
                     Spacer(minLength: 44)
-                    Text(run.promptPreview)
-                        .font(.system(size: 16))
-                        .lineSpacing(5)
-                        .foregroundStyle(theme.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(theme.bgUserBubble, in: draftShape)
-                        .overlay(draftShape.strokeBorder(theme.borderUserBubble, lineWidth: OCMetrics.hairline))
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !run.optimisticImages.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(run.optimisticImages) { img in
+                                        AuthenticatedImageView(
+                                            urlString: img.url,
+                                            loader: { try await fileService.downloadAuthenticatedData(urlString: $0) },
+                                            maxHeight: 200,
+                                            fileId: img.id,
+                                            serverBaseURL: appState.currentServerURL,
+                                            title: img.alt
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if !run.optimisticFiles.isEmpty {
+                            VStack(alignment: .trailing, spacing: 6) {
+                                ForEach(run.optimisticFiles) { file in
+                                    FileAttachmentCard(
+                                        file: file,
+                                        isLoading: appState.loadingPreviewFileIds.contains(file.id)
+                                    ) {
+                                        Task { await appState.previewAttachment(file) }
+                                    }
+                                }
+                            }
+                        }
+                        if !run.promptPreview.isEmpty {
+                            Text(run.promptPreview)
+                                .font(.system(size: 16))
+                                .lineSpacing(5)
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(theme.bgUserBubble, in: draftShape)
+                                .overlay(draftShape.strokeBorder(theme.borderUserBubble, lineWidth: OCMetrics.hairline))
+                        }
+                    }
                 }
             }
 
@@ -822,7 +845,7 @@ private struct LiveRunSlotView: View {
             if showStreamMarkdown {
                 MarkdownRenderer(
                     content: effectiveText,
-                    isStreaming: true,
+                    isStreaming: isActive,
                     codeFontSize: appState.settings.codeFontScale.pointSize,
                     onExpandWidget: { kind, code, title in
                         appState.expandedWidget = ExpandedWidgetPayload(kind: kind, code: code, title: title)

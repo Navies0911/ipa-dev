@@ -102,6 +102,20 @@ struct MessageTurnView: View {
                 .lineSpacing(5)
                 .foregroundStyle(theme.textPrimary)
                 .focused($isEditFocused)
+                .toolbar {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        if isEditFocused {
+                            Spacer()
+                            Button {
+                                isEditFocused = false
+                                dismissGlobalKeyboard()
+                            } label: {
+                                Label("收起", systemImage: "keyboard.chevron.compact.down")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                        }
+                    }
+                }
                 .disabled(appState.isSavingEdit)
 
             if let editError = appState.editError, !editError.isEmpty {

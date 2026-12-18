@@ -20,6 +20,7 @@ struct GatewayStreamParser: Sendable {
         case sendSubscribe(lastEventId: String?)
         case sendResume(lastEventId: String?)
         case refreshTokenAndReconnect
+        case scheduleQuickPoll
         case closeAndFinish
     }
 
@@ -90,7 +91,7 @@ struct GatewayStreamParser: Sendable {
                 let err = Self.extractErrorMessage(msg["error"]) ?? "Agent execution failed"
                 return ParseOutput(events: [.failed(message: err)], action: .closeAndFinish)
             }
-            if !pending && (status == "completed" || status == "done" || status == "interrupted") {
+            if !pending && (status == "completed" || status == "done" || status == "interrupted" || status == "canceled" || status == "cancelled") {
                 return ParseOutput(events: [.completed(reason: status)], action: .closeAndFinish)
             }
             return ParseOutput()
@@ -163,7 +164,9 @@ struct GatewayStreamParser: Sendable {
         if status.isCompleted
             || state == "done"
             || state == "completed"
-            || state == "interrupted" {
+            || state == "interrupted"
+            || state == "canceled"
+            || state == "cancelled" {
             let reason = state.isEmpty ? "completed" : state
             events.append(.completed(reason: reason))
             return ParseOutput(events: events, action: .closeAndFinish)
@@ -185,7 +188,7 @@ struct GatewayStreamParser: Sendable {
                 waitingForHuman = false
             }
             return ParseOutput()
-        case "completed", "done", "interrupted":
+        case "completed", "done", "interrupted", "canceled", "cancelled":
             return ParseOutput(events: [.completed(reason: status)], action: .closeAndFinish)
         case "error", "failed":
             let err = Self.extractErrorMessage(errorValue) ?? "Agent execution failed"
@@ -316,11 +319,26 @@ struct GatewayStreamParser: Sendable {
         case "step_complete", "stream_end", "visible_output_end":
             resetSnapshotSeqs()
             events.append(.syncNeeded)
-            return ParseOutput(events: events, action: nil)
+            let nextScheduled = data["nextStepScheduled"]?.boolValue ?? true
+            let phase = (data["phase"]?.stringValue ?? "").lowercased()
+            let shouldQuickPoll = !nextScheduled
+                || phase == "execution_complete"
+                || evType == "visible_output_end"
+                || evType == "stream_end"
+            return ParseOutput(events: events, action: shouldQuickPoll ? .scheduleQuickPoll : nil)
 
         case "agent_runtime_end", "member_runtime_end":
-            let reason = data["reason"]?.stringValue ?? "completed"
-            events.append(.completed(reason: reason))
+            let rawReason = data["reason"]?.stringValue ?? "completed"
+            let lowerReason = rawReason.lowercased()
+            if lowerReason == "error" || lowerReason == "failed" {
+                let err = Self.extractErrorMessage(data["reasonDetail"])
+                    ?? Self.extractErrorMessage(data["error"])
+                    ?? Self.extractErrorMessage(data["message"])
+                    ?? "Agent execution failed"
+                events.append(.failed(message: err))
+                return ParseOutput(events: events, action: .closeAndFinish)
+            }
+            events.append(.completed(reason: rawReason))
             return ParseOutput(events: events, action: .closeAndFinish)
 
         case "error":
@@ -350,11 +368,13 @@ struct GatewayStreamParser: Sendable {
 
 actor GatewayStreamClient {
     private static let maxMessageBytes = 4 * 1024 * 1024
-    private static let maxReconnectAttempts = 6
+    private static let maxReconnectAttempts = 24
     private static let maxAuthRetries = 3
-    private static let heartbeatIntervalNs: UInt64 = 20_000_000_000
+    private static let heartbeatIntervalNs: UInt64 = 18_000_000_000
     private static let pollFastIntervalNs: UInt64 = 2_000_000_000
-    private static let pollHealthyIntervalNs: UInt64 = 8_000_000_000
+    private static let pollStaleWsIntervalNs: UInt64 = 2_000_000_000
+    private static let pollHealthyIntervalNs: UInt64 = 3_500_000_000
+    private static let pollQuickIntervalNs: UInt64 = 450_000_000
 
     private let gatewayUrl: String?
     private let operationId: String
@@ -374,6 +394,7 @@ actor GatewayStreamClient {
 
     private var isStopped = false
     private var startedAt = Date()
+    private var lastWsActivityAt = Date()
     private var wsReady = false
     private var wsEverReady = false
     private var protocolVersion = 2
@@ -428,6 +449,7 @@ actor GatewayStreamClient {
         stopInternal(sendUnsubscribe: false)
         isStopped = false
         startedAt = Date()
+        lastWsActivityAt = Date()
         wsReady = false
         wsEverReady = false
         protocolVersion = 2
@@ -450,6 +472,19 @@ actor GatewayStreamClient {
 
     func stop() {
         stopInternal(sendUnsubscribe: true)
+    }
+
+    func nudge() {
+        guard !isStopped else { return }
+        reconnectAttempts = 0
+        scheduleNextPoll(delayNs: 0)
+        if !wsReady || webSocketTask == nil || Date().timeIntervalSince(lastWsActivityAt) > 15 {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            if Self.deriveWebSocketBaseURL(from: gatewayUrl) != nil {
+                connectWebSocket()
+            }
+        }
     }
 
     private func beginStreaming() {
@@ -520,6 +555,7 @@ actor GatewayStreamClient {
         task.maximumMessageSize = Self.maxMessageBytes
         webSocketTask = task
         wsReady = false
+        lastWsActivityAt = Date()
 
         let connProtocol = protocolVersion
         task.resume()
@@ -539,6 +575,7 @@ actor GatewayStreamClient {
             do {
                 let message = try await task.receive()
                 if isStopped || webSocketTask !== task { break }
+                lastWsActivityAt = Date()
                 let text: String
                 switch message {
                 case .string(let s):
@@ -590,6 +627,9 @@ actor GatewayStreamClient {
                     handleDisconnect(readyInThisConn: readyInThisConn, connProtocol: connProtocol)
                     return
 
+                case .scheduleQuickPoll:
+                    scheduleNextPoll(delayNs: Self.pollQuickIntervalNs)
+
                 case .closeAndFinish:
                     stopInternal(sendUnsubscribe: false)
                     return
@@ -638,9 +678,34 @@ actor GatewayStreamClient {
                 guard let self else { break }
                 let stillActive = await self.isActiveSocket(task)
                 guard stillActive else { break }
-                await self.sendJSON(["type": "heartbeat"], on: task)
+                let pingOk = await self.sendPing(on: task)
+                guard !Task.isCancelled else { break }
+                if !pingOk {
+                    await self.handleHeartbeatFailure(for: task)
+                    break
+                }
+                let jsonOk = await self.sendJSONChecked(["type": "heartbeat"], on: task)
+                guard !Task.isCancelled else { break }
+                if !jsonOk {
+                    await self.handleHeartbeatFailure(for: task)
+                    break
+                }
             }
         }
+    }
+
+    private func sendPing(on task: URLSessionWebSocketTask) async -> Bool {
+        await withCheckedContinuation { continuation in
+            task.sendPing { error in
+                continuation.resume(returning: error == nil)
+            }
+        }
+    }
+
+    private func handleHeartbeatFailure(for task: URLSessionWebSocketTask) {
+        guard !isStopped, webSocketTask === task else { return }
+        task.cancel(with: .goingAway, reason: nil)
+        handleDisconnect(readyInThisConn: true, connProtocol: protocolVersion)
     }
 
     private func isActiveSocket(_ task: URLSessionWebSocketTask) -> Bool {
@@ -712,10 +777,22 @@ actor GatewayStreamClient {
     private func scheduleNextPoll(delayNs: UInt64? = nil) {
         guard !isStopped else { return }
         pollTask?.cancel()
-        let isHealthy = wsReady && parser.receivedStreamChunk
-        let wait = delayNs ?? (isHealthy ? Self.pollHealthyIntervalNs : Self.pollFastIntervalNs)
+        let isStale = wsReady && Date().timeIntervalSince(lastWsActivityAt) > 4.0
+        let isHealthy = wsReady && parser.receivedStreamChunk && !isStale
+        let wait: UInt64
+        if let delayNs {
+            wait = delayNs
+        } else if isHealthy {
+            wait = Self.pollHealthyIntervalNs
+        } else if isStale {
+            wait = Self.pollStaleWsIntervalNs
+        } else {
+            wait = Self.pollFastIntervalNs
+        }
         pollTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: wait)
+            if wait > 0 {
+                try? await Task.sleep(nanoseconds: wait)
+            }
             guard !Task.isCancelled else { return }
             await self?.pollStatusOnce()
         }
@@ -751,7 +828,8 @@ actor GatewayStreamClient {
                 return
             }
 
-            if !parser.receivedStreamChunk && pollCount >= 2 && pollCount % 2 == 0 {
+            let wsQuiet = Date().timeIntervalSince(lastWsActivityAt) > 8.0
+            if (!parser.receivedStreamChunk || !wsReady || wsQuiet) && pollCount >= 2 && pollCount % 2 == 0 {
                 continuation?.yield(.syncNeeded)
             }
         } catch let error as APIError where error.isUnauthorized {
@@ -773,5 +851,17 @@ actor GatewayStreamClient {
             return
         }
         task.send(.string(text)) { _ in }
+    }
+
+    private func sendJSONChecked(_ object: [String: Any], on task: URLSessionWebSocketTask) async -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            task.send(.string(text)) { error in
+                continuation.resume(returning: error == nil)
+            }
+        }
     }
 }

@@ -220,7 +220,7 @@ struct SettingsSheetView: View {
                             s.preferredProviderId = nil
                         }
                     } else if let match = chatModels.first(where: { modelTag(for: $0) == newTag }) {
-                        Task { await appState.selectModel(match) }
+                        appState.selectModel(match)
                     }
                 }
             )) {

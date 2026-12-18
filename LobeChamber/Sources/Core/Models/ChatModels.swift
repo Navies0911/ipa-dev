@@ -967,6 +967,9 @@ struct LiveRunState: Hashable, Sendable, Identifiable {
     var activeTools: [ToolExecution]
     var stepCount: Int
     var errorMessage: String?
+    var optimisticImages: [MessageImageItem]
+    var optimisticFiles: [MessageFileItem]
+    var isSettling: Bool
 
     init(
         runKey: String,
@@ -987,7 +990,10 @@ struct LiveRunState: Hashable, Sendable, Identifiable {
         streamingReasoning: String = "",
         activeTools: [ToolExecution] = [],
         stepCount: Int = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        optimisticImages: [MessageImageItem] = [],
+        optimisticFiles: [MessageFileItem] = [],
+        isSettling: Bool = false
     ) {
         self.runKey = runKey
         self.operationId = operationId
@@ -1008,6 +1014,9 @@ struct LiveRunState: Hashable, Sendable, Identifiable {
         self.activeTools = activeTools
         self.stepCount = stepCount
         self.errorMessage = errorMessage
+        self.optimisticImages = optimisticImages
+        self.optimisticFiles = optimisticFiles
+        self.isSettling = isSettling
     }
 }
 
@@ -1121,7 +1130,16 @@ struct PendingAttachment: Hashable, Sendable, Identifiable {
     var mimeType: String
     var byteSize: Int64
     var thumbnailData: Data?
+    var localFileURL: URL?
     var status: AttachmentUploadStatus
+
+    var isImage: Bool {
+        if thumbnailData != nil { return true }
+        let lowerMime = mimeType.lowercased()
+        if lowerMime.hasPrefix("image/") { return true }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "tiff", "tif"].contains(ext)
+    }
 
     init(
         id: UUID = UUID(),
@@ -1129,6 +1147,7 @@ struct PendingAttachment: Hashable, Sendable, Identifiable {
         mimeType: String,
         byteSize: Int64,
         thumbnailData: Data? = nil,
+        localFileURL: URL? = nil,
         status: AttachmentUploadStatus = .uploading(progress: 0)
     ) {
         self.id = id
@@ -1136,6 +1155,7 @@ struct PendingAttachment: Hashable, Sendable, Identifiable {
         self.mimeType = mimeType
         self.byteSize = byteSize
         self.thumbnailData = thumbnailData
+        self.localFileURL = localFileURL
         self.status = status
     }
 }
