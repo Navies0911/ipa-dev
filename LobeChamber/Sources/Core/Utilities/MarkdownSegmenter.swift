@@ -43,10 +43,16 @@ enum MarkdownSegmenter {
         pattern: "title\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
         options: [.caseInsensitive]
     )
-    private static let cjkBoldSpanRegex = try? NSRegularExpression(
-        pattern: "([\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3000-\\u303F\\uFF00-\\uFFEF])?\\*\\*([^\\*\\n]+?)\\*\\*([\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3000-\\u303F\\uFF00-\\uFFEF])?",
-        options: []
-    )
+    static let emphasisBoundarySentinel = "\u{E000}"
+
+    static func stripEmphasisBoundarySentinels(_ raw: String) -> String {
+        guard raw.contains(emphasisBoundarySentinel) else { return raw }
+        return raw
+            .replacingOccurrences(of: "\(emphasisBoundarySentinel) ", with: "")
+            .replacingOccurrences(of: " \(emphasisBoundarySentinel)", with: "")
+            .replacingOccurrences(of: emphasisBoundarySentinel, with: "")
+    }
+
     private static let htmlTitleRegex = try? NSRegularExpression(
         pattern: "<title>([^<]{1,80})</title>",
         options: [.caseInsensitive]
@@ -200,10 +206,11 @@ enum MarkdownSegmenter {
         return out
     }
 
-    /// Inserts zero-width spaces around punctuation-flanked `**...**` spans touching CJK characters
-    /// outside fenced/inline code so CommonMark right/left-flanking rules still render bold emphasis.
+    /// Inserts sentinel-marked ASCII spaces around punctuation- or symbol-flanked `**...**` spans
+    /// outside fenced/inline code so `swift-markdown` (`cmark-gfm`) always satisfies CommonMark
+    /// left/right-flanking rules. `InlineAttributedBuilder` strips `emphasisBoundarySentinel` + space.
     static func normalizeCJKBoldBoundaries(_ text: String) -> String {
-        guard text.contains("**"), let regex = cjkBoldSpanRegex else { return text }
+        guard text.contains("**") else { return text }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var out = ""
         out.reserveCapacity(text.count)
@@ -225,66 +232,42 @@ enum MarkdownSegmenter {
                 out.append(line)
                 out.append(suffix)
             } else {
-                out.append(normalizeCJKBoldLine(line, regex: regex))
+                out.append(normalizeCJKBoldLine(line))
                 out.append(suffix)
             }
         }
         return out
     }
 
-    private static func normalizeCJKBoldLine(_ line: String, regex: NSRegularExpression) -> String {
+    private static func isPunctOrSymbol(_ ch: Character) -> Bool {
+        ch.unicodeScalars.first.map {
+            CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
+        } ?? false
+    }
+
+    private static func isMarkdownWhitespace(_ ch: Character) -> Bool {
+        ch.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    private static func normalizeCJKBoldLine(_ line: String) -> String {
         guard line.contains("**") else { return line }
         let chars = Array(line)
         let count = chars.count
-        var result = ""
-        result.reserveCapacity(count)
+        var out = ""
+        out.reserveCapacity(count + 16)
         var i = 0
-        var plainStart = 0
-
-        func flushPlain(upTo end: Int) {
-            guard end > plainStart else { return }
-            let segment = String(chars[plainStart..<end])
-            let ns = segment as NSString
-            let matches = regex.matches(in: segment, options: [], range: NSRange(location: 0, length: ns.length))
-            guard !matches.isEmpty else {
-                result.append(segment)
-                return
-            }
-            var rebuilt = ""
-            var cursor = 0
-            for m in matches {
-                rebuilt.append(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
-                let leadRange = m.range(at: 1)
-                let inner = ns.substring(with: m.range(at: 2))
-                let trailRange = m.range(at: 3)
-                let lead = leadRange.location != NSNotFound ? ns.substring(with: leadRange) : ""
-                let trail = trailRange.location != NSNotFound ? ns.substring(with: trailRange) : ""
-                let firstIsPunct = inner.unicodeScalars.first.map {
-                    CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
-                } ?? false
-                let lastIsPunct = inner.unicodeScalars.last.map {
-                    CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0)
-                } ?? false
-                let needLeadZWSP = !lead.isEmpty && firstIsPunct
-                let needTrailZWSP = !trail.isEmpty && lastIsPunct
-                if needLeadZWSP || needTrailZWSP {
-                    rebuilt.append(lead)
-                    if needLeadZWSP { rebuilt.append("\u{200B}") }
-                    rebuilt.append("**\(inner)**")
-                    if needTrailZWSP { rebuilt.append("\u{200B}") }
-                    rebuilt.append(trail)
-                } else {
-                    rebuilt.append(ns.substring(with: m.range))
-                }
-                cursor = m.range.location + m.range.length
-            }
-            rebuilt.append(ns.substring(from: cursor))
-            result.append(rebuilt)
-        }
 
         while i < count {
+            // Preserve backslash escapes
+            if chars[i] == "\\" && i + 1 < count {
+                out.append(chars[i])
+                out.append(chars[i + 1])
+                i += 2
+                continue
+            }
+
+            // Preserve inline code spans
             if chars[i] == "`" {
-                flushPlain(upTo: i)
                 var ticks = 0
                 while i + ticks < count && chars[i + ticks] == "`" {
                     ticks += 1
@@ -303,14 +286,99 @@ enum MarkdownSegmenter {
                         i += 1
                     }
                 }
-                result.append(contentsOf: chars[start..<i])
-                plainStart = i
+                out.append(contentsOf: chars[start..<i])
                 continue
             }
+
+            if chars[i] == "*" {
+                var openLen = 0
+                while i + openLen < count && chars[i + openLen] == "*" {
+                    openLen += 1
+                }
+                guard (openLen == 2 || openLen == 3),
+                      i + openLen < count,
+                      !isMarkdownWhitespace(chars[i + openLen]) else {
+                    out.append(contentsOf: chars[i..<(i + openLen)])
+                    i += openLen
+                    continue
+                }
+
+                // Scan for matching closing run of exact length `openLen`
+                let innerStart = i + openLen
+                var j = innerStart
+                var closeStart: Int?
+                while j < count {
+                    if chars[j] == "\\" && j + 1 < count {
+                        j += 2
+                        continue
+                    }
+                    if chars[j] == "`" {
+                        var ticks = 0
+                        while j + ticks < count && chars[j + ticks] == "`" {
+                            ticks += 1
+                        }
+                        j += ticks
+                        while j < count {
+                            if chars[j] == "`" {
+                                var run = 0
+                                while j + run < count && chars[j + run] == "`" {
+                                    run += 1
+                                }
+                                j += run
+                                if run == ticks { break }
+                            } else {
+                                j += 1
+                            }
+                        }
+                        continue
+                    }
+                    if chars[j] == "*" {
+                        var closeLen = 0
+                        while j + closeLen < count && chars[j + closeLen] == "*" {
+                            closeLen += 1
+                        }
+                        if closeLen == openLen && j > innerStart && !isMarkdownWhitespace(chars[j - 1]) {
+                            closeStart = j
+                            break
+                        }
+                        j += closeLen
+                        continue
+                    }
+                    j += 1
+                }
+
+                if let closeStart {
+                    let innerFirst = chars[innerStart]
+                    let innerLast = chars[closeStart - 1]
+                    let firstIsPunctOrSym = isPunctOrSymbol(innerFirst)
+                    let lastIsPunctOrSym = isPunctOrSymbol(innerLast)
+                    let hasNonSpaceBefore = i > 0 && !isMarkdownWhitespace(chars[i - 1])
+                    let afterCloseIdx = closeStart + openLen
+                    let hasNonSpaceAfter = afterCloseIdx < count && !isMarkdownWhitespace(chars[afterCloseIdx])
+
+                    if firstIsPunctOrSym && hasNonSpaceBefore {
+                        out.append(emphasisBoundarySentinel)
+                        out.append(" ")
+                    }
+                    out.append(contentsOf: chars[i..<afterCloseIdx])
+                    if lastIsPunctOrSym && hasNonSpaceAfter {
+                        out.append(" ")
+                        out.append(emphasisBoundarySentinel)
+                    }
+                    i = afterCloseIdx
+                    continue
+                }
+
+                out.append(contentsOf: chars[i..<innerStart])
+                i = innerStart
+                continue
+            }
+
+            out.append(chars[i])
             i += 1
         }
-        flushPlain(upTo: count)
-        return result
+
+        return out
     }
 
     static func split(_ raw: String, isStreaming: Bool) -> [MarkdownSegment] {

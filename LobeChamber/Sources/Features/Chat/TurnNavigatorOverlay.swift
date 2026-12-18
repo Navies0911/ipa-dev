@@ -13,8 +13,10 @@ struct TurnNavigatorOverlay: View {
     @Environment(\.appTheme) private var theme
     @State private var filterText: String = ""
 
-    private var indexedTurns: [(index: Int, turn: NormalizedTurn)] {
-        let enumerated = userTurns.enumerated().map { (index: $0.offset + 1, turn: $0.element) }
+    private var indexedTurns: [(index: Int, navRowId: String, turn: NormalizedTurn)] {
+        let enumerated = userTurns.enumerated().map {
+            (index: $0.offset + 1, navRowId: "nav-\($0.element.id)", turn: $0.element)
+        }
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return enumerated }
         return enumerated.filter { item in
@@ -144,7 +146,7 @@ struct TurnNavigatorOverlay: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(items, id: \.turn.id) { item in
+                        ForEach(items, id: \.navRowId) { item in
                             let isActive = highlightedTurnId == item.turn.id
                             Button {
                                 onJumpToTurn(item.turn.id)

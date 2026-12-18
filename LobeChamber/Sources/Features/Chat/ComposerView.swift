@@ -12,8 +12,6 @@ struct ComposerView: View {
     @State private var isPhotoPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var isCameraPresented: Bool = false
-    @State private var isPolishing: Bool = false
-    @State private var prePolishBackup: String?
     @FocusState private var isInputFocused: Bool
 
     private var hasText: Bool {
@@ -115,29 +113,6 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var topContextStrips: some View {
-        if let _ = prePolishBackup {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.accentPrimary)
-                Text("已润色提示词")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
-                Button("撤销") {
-                    if let backup = prePolishBackup {
-                        appState.composerText = backup
-                        prePolishBackup = nil
-                    }
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(theme.accentPrimary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 2)
-        }
-
         if !appState.pendingAttachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -259,11 +234,6 @@ struct ComposerView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 6)
-            .onChange(of: appState.composerText) { _, newValue in
-                if prePolishBackup != nil && newValue.isEmpty {
-                    prePolishBackup = nil
-                }
-            }
         }
     }
 
@@ -281,11 +251,6 @@ struct ComposerView: View {
             if let model = appState.activeModel, model.isDirectFlagship {
                 reasoningEffortButton(for: model)
                     .fixedSize()
-            }
-            if hasText && !isRunning {
-                polishButton
-                    .fixedSize()
-                    .transition(.scale(scale: 0.82).combined(with: .opacity))
             }
             Spacer(minLength: 4)
             dictationButton
@@ -413,34 +378,6 @@ struct ComposerView: View {
         .accessibilityLabel("推理思考等级：\(active.label)")
     }
 
-    private var polishButton: some View {
-        Button {
-            guard !isPolishing else { return }
-            isPolishing = true
-            Task {
-                if let backup = await appState.enhanceComposerPrompt() {
-                    prePolishBackup = backup
-                }
-                isPolishing = false
-            }
-        } label: {
-            Group {
-                if isPolishing {
-                    ProgressView().scaleEffect(0.65)
-                } else {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13))
-                }
-            }
-            .foregroundStyle(theme.textSecondary)
-            .frame(width: 34, height: 34)
-            .background(theme.bgTile, in: Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isPolishing)
-        .accessibilityLabel("润色提示词")
-    }
-
     private var dictationButton: some View {
         Button {
             Task {
@@ -485,7 +422,6 @@ struct ComposerView: View {
 
         return Button {
             if showSteerSend {
-                prePolishBackup = nil
                 isInputFocused = false
                 if dictation.isRecording { dictation.stop() }
                 Task { await appState.sendCurrentComposer() }
@@ -495,7 +431,6 @@ struct ComposerView: View {
                     Task { await appState.stopRun(key: key) }
                 }
             } else {
-                prePolishBackup = nil
                 isInputFocused = false
                 if dictation.isRecording { dictation.stop() }
                 Task { await appState.sendCurrentComposer() }

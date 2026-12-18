@@ -43,7 +43,6 @@ struct MessageTurnView: View {
     @ScaledMetric(relativeTo: .body) private var scaledBodySize: CGFloat = 16
     @State private var copiedFeedback: Bool = false
     @State private var showUsagePopover: Bool = false
-    @State private var isTransforming: Bool = false
     @FocusState private var isEditFocused: Bool
 
     private var isUser: Bool { turn.role == "user" }
@@ -441,6 +440,15 @@ struct MessageTurnView: View {
                         Text("\(Formatters.compactTokens(tokens)) tok")
                             .monospacedDigit()
                     }
+                    if let cached = turn.usage?.inputCachedTokens, cached > 0,
+                       let input = turn.usage?.totalInputTokens, input > 0 {
+                        let pct = min(100, Int((Double(cached) / Double(input) * 100).rounded()))
+                        Text("·")
+                            .foregroundStyle(theme.textSeparator)
+                        Text("⚡\(pct)%")
+                            .monospacedDigit()
+                            .foregroundStyle(theme.statusCompleted)
+                    }
                     if let ttft = turn.usage?.ttft, ttft > 0 {
                         Text("·")
                             .foregroundStyle(theme.textSeparator)
@@ -465,10 +473,6 @@ struct MessageTurnView: View {
 
             Spacer(minLength: 4)
 
-            if isTransforming {
-                ProgressView().scaleEffect(0.65)
-            }
-
             HStack(spacing: 2) {
                 if hasVisibleContent {
                     footerIconButton(copiedFeedback ? "checkmark" : "doc.on.doc", label: "复制") {
@@ -482,15 +486,6 @@ struct MessageTurnView: View {
                 }
                 Menu {
                     if hasVisibleContent {
-                        Menu {
-                            ForEach(QuickTransformMode.allCases, id: \.self) { mode in
-                                Button(mode.label) {
-                                    runTransform(mode)
-                                }
-                            }
-                        } label: {
-                            Label("快速转换", systemImage: "sparkles")
-                        }
                         ShareLink(item: turn.content) {
                             Label("分享内容", systemImage: "square.and.arrow.up")
                         }
@@ -524,8 +519,22 @@ struct MessageTurnView: View {
             if let input = turn.usage?.totalInputTokens {
                 Text("输入：\(Formatters.compactTokens(input))").font(.system(size: 12).monospacedDigit())
             }
+            if let cached = turn.usage?.inputCachedTokens, cached > 0 {
+                let rate = (turn.usage?.totalInputTokens ?? 0) > 0
+                    ? String(format: " (%.0f%%)", min(100, Double(cached) / Double(turn.usage!.totalInputTokens!) * 100))
+                    : ""
+                Text("缓存命中：\(Formatters.compactTokens(cached))\(rate)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(theme.statusCompleted)
+            }
+            if let writeCache = turn.usage?.inputWriteCacheTokens, writeCache > 0 {
+                Text("缓存写入：\(Formatters.compactTokens(writeCache))").font(.system(size: 12).monospacedDigit())
+            }
             if let output = turn.usage?.totalOutputTokens {
                 Text("输出：\(Formatters.compactTokens(output))").font(.system(size: 12).monospacedDigit())
+            }
+            if let reasoningTok = turn.usage?.outputReasoningTokens, reasoningTok > 0 {
+                Text("思考 token：\(Formatters.compactTokens(reasoningTok))").font(.system(size: 12).monospacedDigit())
             }
             if let tps = turn.usage?.tps, tps > 0 {
                 Text(String(format: "速度：%.1f tok/s", tps)).font(.system(size: 12).monospacedDigit())
@@ -567,15 +576,6 @@ struct MessageTurnView: View {
         Task {
             try? await Task.sleep(for: .seconds(1.5))
             copiedFeedback = false
-        }
-    }
-
-    private func runTransform(_ mode: QuickTransformMode) {
-        guard !isTransforming else { return }
-        isTransforming = true
-        Task {
-            await appState.runQuickTransform(mode: mode, content: turn.content)
-            isTransforming = false
         }
     }
 

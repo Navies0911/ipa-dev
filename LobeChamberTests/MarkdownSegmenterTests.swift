@@ -155,8 +155,64 @@ final class MarkdownSegmenterTests: XCTestCase {
             XCTFail("Expected lowercase attribute keys to parse TYPE and TITLE")
         }
 
+        let s = MarkdownSegmenter.emphasisBoundarySentinel
         let boldFixed = MarkdownSegmenter.normalizeCJKBoldBoundaries("前文**「中文」**后续 `**「代码」**`")
-        XCTAssertTrue(boldFixed.contains("前文\u{200B}**「中文」**\u{200B}后续"))
+        XCTAssertTrue(boldFixed.contains("前文\(s) **「中文」** \(s)后续"))
         XCTAssertTrue(boldFixed.contains("`**「代码」**`"))
+    }
+
+    func testCJKBoldBoundariesParseToStrongInSwiftMarkdown() {
+        let cases: [(input: String, expectedStrongs: [String], expectedPlain: String)] = [
+            (
+                "我的结论：**“双骄”是成立的，但它是一个时代叙事，不是一场平局。** 梅西更强在质量与全能",
+                ["“双骄”是成立的，但它是一个时代叙事，不是一场平局。"],
+                "我的结论：“双骄”是成立的，但它是一个时代叙事，不是一场平局。 梅西更强在质量与全能"
+            ),
+            (
+                "前文**「中文」**后续",
+                ["「中文」"],
+                "前文「中文」后续"
+            ),
+            (
+                "所谓**“双骄”**是指",
+                ["“双骄”"],
+                "所谓“双骄”是指"
+            ),
+            (
+                "- **核心结论（2026）：**梅西领先",
+                ["核心结论（2026）："],
+                "核心结论（2026）：梅西领先"
+            ),
+            (
+                "达到**100%**纯度与**C++**性能",
+                ["100%", "C++"],
+                "达到100%纯度与C++性能"
+            ),
+            (
+                "多个**“A”**和**《B》**并行",
+                ["“A”", "《B》"],
+                "多个“A”和《B》并行"
+            ),
+            (
+                "保留`**“代码”**`与\\*\\*转义\\*\\*",
+                [],
+                "保留**“代码”**与**转义**"
+            ),
+            (
+                "测试**“含`code`引用”**后续",
+                ["“含code引用”"],
+                "测试“含code引用”后续"
+            ),
+        ]
+
+        for item in cases {
+            let parsed = MarkdownProseProbe.parseStrongTextsAndPlain(item.input)
+            XCTAssertEqual(parsed.strongs, item.expectedStrongs, "Failed strong AST for: \(item.input)")
+            XCTAssertEqual(parsed.plain, item.expectedPlain, "Failed plain text for: \(item.input)")
+            XCTAssertFalse(parsed.plain.contains(MarkdownSegmenter.emphasisBoundarySentinel))
+            if !item.expectedStrongs.isEmpty {
+                XCTAssertFalse(parsed.plain.contains("**"), "Raw ** leaked for: \(item.input)")
+            }
+        }
     }
 }

@@ -115,6 +115,7 @@ enum MessageNormalizer {
                 model: firstMsg.model,
                 provider: firstMsg.provider,
                 usage: firstMsg.usage,
+                lastStepUsage: firstMsg.usage,
                 errorMessage: firstMsg.errorMessage,
                 createdAt: firstMsg.createdAt,
                 sourceMessageIds: [firstMsg.id],
@@ -149,7 +150,10 @@ enum MessageNormalizer {
                     }
                     if let model = msg.model, !model.isEmpty { turn.model = model }
                     if let provider = msg.provider, !provider.isEmpty { turn.provider = provider }
-                    if let usage = msg.usage { turn.usage = mergeUsage(turn.usage, usage) }
+                    if let usage = msg.usage {
+                        turn.lastStepUsage = usage
+                        turn.usage = mergeUsage(turn.usage, usage)
+                    }
                     if let err = msg.errorMessage, !err.isEmpty { turn.errorMessage = err }
                     if !msg.citations.isEmpty {
                         turn.citations = deduplicateCitations(turn.citations + msg.citations)
@@ -494,7 +498,10 @@ enum MessageNormalizer {
                     }
                     if let model = msg.model, !model.isEmpty { turns[idx].model = model }
                     if let provider = msg.provider, !provider.isEmpty { turns[idx].provider = provider }
-                    if let usage = msg.usage { turns[idx].usage = mergeUsage(turns[idx].usage, usage) }
+                    if let usage = msg.usage {
+                        turns[idx].lastStepUsage = usage
+                        turns[idx].usage = mergeUsage(turns[idx].usage, usage)
+                    }
                     if let err = msg.errorMessage, !err.isEmpty { turns[idx].errorMessage = err }
                     if !msg.citations.isEmpty {
                         turns[idx].citations = deduplicateCitations(turns[idx].citations + msg.citations)
@@ -517,6 +524,7 @@ enum MessageNormalizer {
                             model: msg.model,
                             provider: msg.provider,
                             usage: msg.usage,
+                            lastStepUsage: msg.usage,
                             errorMessage: msg.errorMessage,
                             createdAt: msg.createdAt,
                             sourceMessageIds: [msg.id],
@@ -633,11 +641,19 @@ enum MessageNormalizer {
         let inSum = (prev.totalInputTokens ?? 0) + (next.totalInputTokens ?? 0)
         let outSum = (prev.totalOutputTokens ?? 0) + (next.totalOutputTokens ?? 0)
         let totalSum = (prev.totalTokens ?? 0) + (next.totalTokens ?? 0)
+        let cachedSum = (prev.inputCachedTokens ?? 0) + (next.inputCachedTokens ?? 0)
+        let writeCacheSum = (prev.inputWriteCacheTokens ?? 0) + (next.inputWriteCacheTokens ?? 0)
+        let missCacheSum = (prev.inputCacheMissTokens ?? 0) + (next.inputCacheMissTokens ?? 0)
+        let reasoningOutSum = (prev.outputReasoningTokens ?? 0) + (next.outputReasoningTokens ?? 0)
         let costSum = (prev.cost ?? 0) + (next.cost ?? 0)
         return MessageUsage(
             totalInputTokens: inSum > 0 ? inSum : nil,
             totalOutputTokens: outSum > 0 ? outSum : nil,
             totalTokens: totalSum > 0 ? totalSum : nil,
+            inputCachedTokens: cachedSum > 0 ? cachedSum : nil,
+            inputWriteCacheTokens: writeCacheSum > 0 ? writeCacheSum : nil,
+            inputCacheMissTokens: missCacheSum > 0 ? missCacheSum : nil,
+            outputReasoningTokens: reasoningOutSum > 0 ? reasoningOutSum : nil,
             cost: costSum > 0 ? costSum : nil,
             tps: next.tps ?? prev.tps,
             ttft: prev.ttft ?? next.ttft

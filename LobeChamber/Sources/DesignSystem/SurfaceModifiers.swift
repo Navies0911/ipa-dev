@@ -85,6 +85,7 @@ private struct OCSurfaceRaisedModifier: ViewModifier {
 private struct OCSurfaceFloatingModifier: ViewModifier {
     @Environment(\.appTheme) private var theme
     let cornerRadius: CGFloat
+    let interactive: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -92,7 +93,7 @@ private struct OCSurfaceFloatingModifier: ViewModifier {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular, in: shape)
+                .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
                 .shadow(
                     color: Color.black.opacity(theme.isDark ? 0.42 : 0.11),
                     radius: 20,
@@ -205,8 +206,8 @@ extension View {
         modifier(OCSurfaceRaisedModifier(cornerRadius: cornerRadius, isFocused: isFocused))
     }
 
-    func ocSurfaceFloating(cornerRadius: CGFloat = 18) -> some View {
-        modifier(OCSurfaceFloatingModifier(cornerRadius: cornerRadius))
+    func ocSurfaceFloating(cornerRadius: CGFloat = 18, interactive: Bool = false) -> some View {
+        modifier(OCSurfaceFloatingModifier(cornerRadius: cornerRadius, interactive: interactive))
     }
 
     func ocTile(cornerRadius: CGFloat = 12) -> some View {

@@ -14,22 +14,26 @@ struct ContextUsageSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let cache = appState.activeSessionCacheStats
+        return NavigationStack {
             List {
                 Section("上下文窗口") {
                     HStack(spacing: 16) {
                         ContextUsageRing(progress: appState.activeContextUsageProgress, size: 42)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("\(Formatters.compactTokens(appState.activeTotalTokens)) / \(Formatters.compactTokens(contextWindow)) tokens")
+                            Text("\(Formatters.compactTokens(appState.activeCurrentContextTokens)) / \(Formatters.compactTokens(contextWindow)) tokens")
                                 .font(.system(size: 16, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(theme.textPrimary)
-                            Text(String(format: "已使用 %.1f%% · 共 %d 条消息", appState.activeContextUsageProgress * 100, appState.activeNormalizedTurns.count))
+                            Text(String(format: "当前已占 %.1f%% · 共 %d 条消息", appState.activeContextUsageProgress * 100, appState.activeNormalizedTurns.count))
                                 .font(.system(size: 13).monospacedDigit())
                                 .foregroundStyle(theme.textMuted)
                         }
                     }
                     .padding(.vertical, 4)
 
+                    if appState.activeTotalTokens > 0 {
+                        LabeledContent("累计吞吐", value: "\(Formatters.compactTokens(appState.activeTotalTokens)) tok")
+                    }
                     if let model = appState.activeModel {
                         LabeledContent("当前模型", value: model.shortLabel)
                         LabeledContent("服务商", value: model.providerId)
@@ -40,6 +44,44 @@ struct ContextUsageSheet: View {
                 }
                 .listRowBackground(theme.bgElevated)
                 .listRowSeparatorTint(theme.divider)
+
+                if cache.totalInput > 0 || cache.totalCached > 0 || cache.totalWrite > 0 {
+                    Section("Prompt 缓存命中") {
+                        if cache.latestInput > 0 {
+                            let latestPct = cache.latestCached > 0
+                                ? min(100, Double(cache.latestCached) / Double(cache.latestInput) * 100)
+                                : 0
+                            LabeledContent("本轮缓存命中") {
+                                if cache.latestCached > 0 {
+                                    Text(String(format: "%.1f%% (%@/%@)", latestPct, Formatters.compactTokens(cache.latestCached), Formatters.compactTokens(cache.latestInput)))
+                                        .foregroundStyle(theme.statusCompleted)
+                                        .monospacedDigit()
+                                } else if cache.latestWrite > 0 {
+                                    Text("已写入 \(Formatters.compactTokens(cache.latestWrite))")
+                                        .foregroundStyle(theme.accentPrimary)
+                                        .monospacedDigit()
+                                } else {
+                                    Text("未命中")
+                                        .foregroundStyle(theme.textMuted)
+                                }
+                            }
+                        }
+                        if cache.totalInput > 0 {
+                            let totalPct = cache.totalCached > 0
+                                ? min(100, Double(cache.totalCached) / Double(cache.totalInput) * 100)
+                                : 0
+                            LabeledContent("本对话累计命中") {
+                                Text(cache.totalCached > 0
+                                     ? String(format: "%.1f%% (%@)", totalPct, Formatters.compactTokens(cache.totalCached))
+                                     : "0%")
+                                    .foregroundStyle(cache.totalCached > 0 ? theme.statusCompleted : theme.textMuted)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .listRowBackground(theme.bgElevated)
+                    .listRowSeparatorTint(theme.divider)
+                }
 
                 Section("执行环境与工具") {
                     Button {

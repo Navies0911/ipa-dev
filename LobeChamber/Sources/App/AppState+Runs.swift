@@ -944,37 +944,6 @@ extension AppState {
         }
     }
 
-    // MARK: - Fast Model Helpers (Polish & Transform)
-    func enhanceComposerPrompt() async -> String? {
-        let raw = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, let fast = resolveFastModel() else { return nil }
-        do {
-            let enhanced = try await api.enhancePrompt(raw, provider: fast.provider, model: fast.model)
-            let trimmed = enhanced.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            composerText = trimmed
-            hapticSuccessNonce &+= 1
-            return raw
-        } catch {
-            showToast("提示词润色失败：\(error.localizedDescription)", isError: true)
-            return nil
-        }
-    }
-
-    func runQuickTransform(mode: QuickTransformMode, content: String) async {
-        guard let fast = resolveFastModel() else {
-            showToast("未找到可用的快速模型", isError: true)
-            return
-        }
-        do {
-            let result = try await api.quickTransform(mode: mode, content: content, provider: fast.provider, model: fast.model)
-            pendingTransformResult = TransformResultPayload(title: mode.label, content: result)
-            hapticSuccessNonce &+= 1
-        } catch {
-            showToast("转换失败：\(error.localizedDescription)", isError: true)
-        }
-    }
-
     // MARK: - Private Helpers
     private func readyAttachmentIds() -> [String] {
         pendingAttachments.compactMap { item in

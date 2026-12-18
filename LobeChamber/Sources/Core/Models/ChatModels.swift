@@ -627,6 +627,10 @@ struct MessageUsage: Codable, Hashable, Sendable {
     var totalInputTokens: Int?
     var totalOutputTokens: Int?
     var totalTokens: Int?
+    var inputCachedTokens: Int?
+    var inputWriteCacheTokens: Int?
+    var inputCacheMissTokens: Int?
+    var outputReasoningTokens: Int?
     var cost: Double?
     var tps: Double?
     var ttft: Double?
@@ -635,6 +639,10 @@ struct MessageUsage: Codable, Hashable, Sendable {
         totalInputTokens: Int? = nil,
         totalOutputTokens: Int? = nil,
         totalTokens: Int? = nil,
+        inputCachedTokens: Int? = nil,
+        inputWriteCacheTokens: Int? = nil,
+        inputCacheMissTokens: Int? = nil,
+        outputReasoningTokens: Int? = nil,
         cost: Double? = nil,
         tps: Double? = nil,
         ttft: Double? = nil
@@ -642,13 +650,19 @@ struct MessageUsage: Codable, Hashable, Sendable {
         self.totalInputTokens = totalInputTokens
         self.totalOutputTokens = totalOutputTokens
         self.totalTokens = totalTokens
+        self.inputCachedTokens = inputCachedTokens
+        self.inputWriteCacheTokens = inputWriteCacheTokens
+        self.inputCacheMissTokens = inputCacheMissTokens
+        self.outputReasoningTokens = outputReasoningTokens
         self.cost = cost
         self.tps = tps
         self.ttft = ttft
     }
 
     private enum CodingKeys: String, CodingKey {
-        case totalInputTokens, totalOutputTokens, totalTokens, cost, tps, ttft
+        case totalInputTokens, totalOutputTokens, totalTokens
+        case inputCachedTokens, inputWriteCacheTokens, inputCacheMissTokens, outputReasoningTokens
+        case cost, tps, ttft
     }
 
     init(from decoder: Decoder) throws {
@@ -656,6 +670,10 @@ struct MessageUsage: Codable, Hashable, Sendable {
         self.totalInputTokens = try? container.decodeIfPresent(Int.self, forKey: .totalInputTokens)
         self.totalOutputTokens = try? container.decodeIfPresent(Int.self, forKey: .totalOutputTokens)
         self.totalTokens = try? container.decodeIfPresent(Int.self, forKey: .totalTokens)
+        self.inputCachedTokens = try? container.decodeIfPresent(Int.self, forKey: .inputCachedTokens)
+        self.inputWriteCacheTokens = try? container.decodeIfPresent(Int.self, forKey: .inputWriteCacheTokens)
+        self.inputCacheMissTokens = try? container.decodeIfPresent(Int.self, forKey: .inputCacheMissTokens)
+        self.outputReasoningTokens = try? container.decodeIfPresent(Int.self, forKey: .outputReasoningTokens)
         if let d = try? container.decodeIfPresent(Double.self, forKey: .cost) {
             self.cost = d
         } else if let s = try? container.decodeIfPresent(String.self, forKey: .cost) {
@@ -836,14 +854,24 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
 
         let directUsage = try? container.decodeIfPresent(MessageUsage.self, forKey: .usage)
         let metadata = try? container.decodeIfPresent(JSONValue.self, forKey: .metadata)
-        if let directUsage {
-            self.usage = directUsage
+        if var merged = directUsage {
+            if merged.inputCachedTokens == nil { merged.inputCachedTokens = metadata?["inputCachedTokens"]?.intValue }
+            if merged.inputWriteCacheTokens == nil { merged.inputWriteCacheTokens = metadata?["inputWriteCacheTokens"]?.intValue }
+            if merged.inputCacheMissTokens == nil { merged.inputCacheMissTokens = metadata?["inputCacheMissTokens"]?.intValue }
+            if merged.outputReasoningTokens == nil { merged.outputReasoningTokens = metadata?["outputReasoningTokens"]?.intValue }
+            if merged.tps == nil { merged.tps = metadata?["tps"]?.doubleValue }
+            if merged.ttft == nil { merged.ttft = metadata?["ttft"]?.doubleValue }
+            self.usage = merged
         } else if let meta = metadata,
-                  meta["totalTokens"] != nil || meta["totalInputTokens"] != nil || meta["totalOutputTokens"] != nil || meta["cost"] != nil {
+                  meta["totalTokens"] != nil || meta["totalInputTokens"] != nil || meta["totalOutputTokens"] != nil || meta["cost"] != nil || meta["inputCachedTokens"] != nil {
             self.usage = MessageUsage(
                 totalInputTokens: meta["totalInputTokens"]?.intValue,
                 totalOutputTokens: meta["totalOutputTokens"]?.intValue,
                 totalTokens: meta["totalTokens"]?.intValue,
+                inputCachedTokens: meta["inputCachedTokens"]?.intValue,
+                inputWriteCacheTokens: meta["inputWriteCacheTokens"]?.intValue,
+                inputCacheMissTokens: meta["inputCacheMissTokens"]?.intValue,
+                outputReasoningTokens: meta["outputReasoningTokens"]?.intValue,
                 cost: meta["cost"]?.doubleValue,
                 tps: meta["tps"]?.doubleValue,
                 ttft: meta["ttft"]?.doubleValue
@@ -1125,6 +1153,7 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
     var model: String?
     var provider: String?
     var usage: MessageUsage?
+    var lastStepUsage: MessageUsage?
     var errorMessage: String?
     var createdAt: Date?
     var sourceMessageIds: [String]
@@ -1148,6 +1177,7 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
         model: String? = nil,
         provider: String? = nil,
         usage: MessageUsage? = nil,
+        lastStepUsage: MessageUsage? = nil,
         errorMessage: String? = nil,
         createdAt: Date? = nil,
         sourceMessageIds: [String] = [],
@@ -1170,6 +1200,7 @@ struct NormalizedTurn: Hashable, Sendable, Identifiable {
         self.model = model
         self.provider = provider
         self.usage = usage
+        self.lastStepUsage = lastStepUsage
         self.errorMessage = errorMessage
         self.createdAt = createdAt
         self.sourceMessageIds = sourceMessageIds

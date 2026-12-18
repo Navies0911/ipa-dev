@@ -1004,14 +1004,18 @@ private enum InlineAttributedBuilder {
         }
     }
 
-    /// Restores pre-protected `\(...\)` inline LaTeX tokens (`LCINLINEMATH<n>END`) with crisp italic serif typography.
+    /// Restores pre-protected `\(...\)` inline LaTeX tokens (`LCINLINEMATH<n>END`) with crisp italic serif typography,
+    /// and strips any `MarkdownSegmenter.emphasisBoundarySentinel` spacing inserted for CJK/punctuation bold boundaries.
     private static func appendStyledText(
-        _ string: String,
+        _ rawString: String,
         style: InlineStyle,
         theme: AppTheme,
         mathTokens: [String: String],
         into out: inout AttributedString
     ) {
+        let string = MarkdownSegmenter.stripEmphasisBoundarySentinels(rawString)
+        guard !string.isEmpty else { return }
+
         let prefix = ProsePreprocessor.tokenPrefix
         let suffix = ProsePreprocessor.tokenSuffix
         guard !mathTokens.isEmpty, string.contains(prefix) else {
@@ -1056,3 +1060,47 @@ private enum InlineAttributedBuilder {
         }
     }
 }
+
+#if DEBUG
+enum MarkdownProseProbe {
+    private struct StrongCollector: MarkupWalker {
+        var strongs: [String] = []
+        var plain: String = ""
+
+        mutating func visitStrong(_ strong: Markdown.Strong) {
+            var inner = ""
+            collectPlain(strong, into: &inner)
+            strongs.append(MarkdownSegmenter.stripEmphasisBoundarySentinels(inner))
+            descendInto(strong)
+        }
+
+        mutating func visitText(_ text: Markdown.Text) {
+            plain.append(MarkdownSegmenter.stripEmphasisBoundarySentinels(text.string))
+        }
+
+        mutating func visitInlineCode(_ inlineCode: Markdown.InlineCode) {
+            plain.append(inlineCode.code)
+        }
+
+        private func collectPlain(_ node: any Markdown.Markup, into out: inout String) {
+            if let t = node as? Markdown.Text {
+                out.append(t.string)
+            } else if let c = node as? Markdown.InlineCode {
+                out.append(c.code)
+            } else {
+                for child in node.children {
+                    collectPlain(child, into: &out)
+                }
+            }
+        }
+    }
+
+    static func parseStrongTextsAndPlain(_ raw: String) -> (strongs: [String], plain: String) {
+        let prepared = ProsePreprocessor.prepare(raw)
+        let doc = Markdown.Document(parsing: prepared.markdown)
+        var collector = StrongCollector()
+        collector.visit(doc)
+        return (collector.strongs, collector.plain)
+    }
+}
+#endif

@@ -49,12 +49,6 @@ struct PreviewImagePayload: Identifiable, Equatable {
     let title: String?
 }
 
-struct TransformResultPayload: Identifiable, Equatable {
-    let id = UUID()
-    let title: String
-    let content: String
-}
-
 struct EditingMessageState: Equatable {
     let messageId: String
     let originalContent: String
@@ -202,7 +196,6 @@ final class AppState {
     private var toastDismissTask: Task<Void, Never>?
     private var isUnauthorizedHalted: Bool = false
     var isConnectionWarmed: Bool = false
-    var pendingTransformResult: TransformResultPayload?
 
     // MARK: - Init
     init() {
@@ -412,16 +405,42 @@ final class AppState {
         return pendingInterventions[opId] ?? []
     }
 
+    var activeCurrentContextTokens: Int {
+        if let latest = activeNormalizedTurns.reversed().compactMap({ $0.lastStepUsage ?? $0.usage }).first {
+            let io = (latest.totalInputTokens ?? 0) + (latest.totalOutputTokens ?? 0)
+            if io > 0 { return io }
+            if let total = latest.totalTokens, total > 0 { return total }
+        }
+        return activeTotalTokens
+    }
+
     var activeContextUsageProgress: Double {
-        let total = activeTopic?.totalTokens
-            ?? activeMessages.compactMap(\.usage?.totalTokens).reduce(0, +)
+        let total = activeCurrentContextTokens
         let window = activeModel?.contextWindowTokens ?? 128_000
         guard window > 0, total > 0 else { return 0 }
         return min(1.0, Double(total) / Double(window))
     }
 
     var activeTotalTokens: Int {
-        activeTopic?.totalTokens ?? activeMessages.compactMap(\.usage?.totalTokens).reduce(0, +)
+        let summed = activeNormalizedTurns.compactMap(\.usage?.totalTokens).reduce(0, +)
+        if summed > 0 { return summed }
+        return activeTopic?.totalTokens ?? activeMessages.compactMap(\.usage?.totalTokens).reduce(0, +)
+    }
+
+    var activeSessionCacheStats: (latestInput: Int, latestCached: Int, latestWrite: Int, totalInput: Int, totalCached: Int, totalWrite: Int) {
+        let usages = activeNormalizedTurns.compactMap(\.usage)
+        let latest = usages.last
+        let totalIn = usages.compactMap(\.totalInputTokens).reduce(0, +)
+        let totalCached = usages.compactMap(\.inputCachedTokens).reduce(0, +)
+        let totalWrite = usages.compactMap(\.inputWriteCacheTokens).reduce(0, +)
+        return (
+            latestInput: latest?.totalInputTokens ?? 0,
+            latestCached: latest?.inputCachedTokens ?? 0,
+            latestWrite: latest?.inputWriteCacheTokens ?? 0,
+            totalInput: totalIn,
+            totalCached: totalCached,
+            totalWrite: totalWrite
+        )
     }
 
     var totalConnectorToolCount: Int {
@@ -686,7 +705,6 @@ final class AppState {
         expandedWidget = nil
         previewFile = nil
         previewImage = nil
-        pendingTransformResult = nil
         topics = []
         projects = []
         projectTopicsMap = [:]

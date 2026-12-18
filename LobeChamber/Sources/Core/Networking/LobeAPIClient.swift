@@ -170,19 +170,6 @@ struct OperationStatusResponse: Codable, Hashable, Sendable {
     }
 }
 
-enum QuickTransformMode: String, Sendable, CaseIterable {
-    case summarize, translateZh, translateEn, actionItems
-
-    var label: String {
-        switch self {
-        case .summarize: return "速读摘要"
-        case .translateZh: return "译为中文"
-        case .translateEn: return "译为英文"
-        case .actionItems: return "提取待办"
-        }
-    }
-}
-
 private final class InterventionRawCache: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: [JSONValue]] = [:]
@@ -897,41 +884,6 @@ final class LobeAPIClient: Sendable {
         } catch {
             return nil
         }
-    }
-
-    func enhancePrompt(_ raw: String, provider: String, model: String) async throws -> String {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "" }
-        let systemPrompt = "你是 Prompt 优化专家。请把用户简短或模糊的输入改写为更清晰、结构化、可直接交给 AI 助手高质量执行的指令。保留用户原本的语言和全部意图，不要凭空捏造不存在的事实，也不要输出任何解释说明或引号包装，只直接输出优化后的最终 Prompt 正文。"
-        let messages: [JSONValue] = [
-            .object(["role": .string("system"), "content": .string(systemPrompt)]),
-            .object(["role": .string("user"), "content": .string(cleaned)]),
-        ]
-        return try await callFastChat(provider: provider, model: model, messages: messages, temperature: 0.35)
-    }
-
-    func quickTransform(
-        mode: QuickTransformMode,
-        content: String,
-        provider: String,
-        model: String
-    ) async throws -> String {
-        let systemPrompt: String
-        switch mode {
-        case .summarize:
-            systemPrompt = "请用简洁的中文把以下内容提炼为「核心结论 + 3～5 条要点」（TL;DR），保留关键数据与链接，总长度控制在 220 字以内。"
-        case .translateZh:
-            systemPrompt = "请将以下内容精准流畅地翻译为自然地道的简体中文，保留原有 Markdown 结构、代码和链接不变。"
-        case .translateEn:
-            systemPrompt = "Translate the following content into crisp, natural English while preserving all Markdown formatting, code blocks, and links."
-        case .actionItems:
-            systemPrompt = "请从以下内容中提取可执行待办清单（Action Items），使用 Markdown 复选框 `- [ ]` 格式按优先级排列，直奔主题。"
-        }
-        let messages: [JSONValue] = [
-            .object(["role": .string("system"), "content": .string(systemPrompt)]),
-            .object(["role": .string("user"), "content": .string(String(content.prefix(12_000)))]),
-        ]
-        return try await callFastChat(provider: provider, model: model, messages: messages, temperature: 0.25)
     }
 
     // MARK: - Projects & Working Directories
