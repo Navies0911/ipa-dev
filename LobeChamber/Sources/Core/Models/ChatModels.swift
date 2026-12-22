@@ -103,7 +103,7 @@ struct ModelItem: Codable, Hashable, Sendable, Identifiable {
     /// Exact Magpie direct flagship reasoning levels (smart-routing groups return empty).
     var supportedReasoningEfforts: [ReasoningEffort] {
         switch id.lowercased() {
-        case "group/claude-opus-5-5",
+        case "group/claude-opus-5-6",
              "group/claude-fable-5-2",
              "group/gpt-6.2-sol",
              "group/gpt-6.3-astra":
@@ -133,7 +133,7 @@ struct ModelItem: Codable, Hashable, Sendable, Identifiable {
         switch id.lowercased() {
         case "group/deepseek-flash": return "DeepSeek V4.1 Flash"
         case "group/gemini-4-neon": return "Gemini 4 Neon"
-        case "group/claude-opus-5-5": return "Claude Opus 5.5"
+        case "group/claude-opus-5-6": return "Claude Opus 5.6"
         case "group/claude-fable-5-2": return "Claude Fable 5.2"
         case "group/gpt-6.2-sol": return "GPT-6.2 Sol"
         case "group/gpt-6.3-astra": return "GPT-6.3 Astra"

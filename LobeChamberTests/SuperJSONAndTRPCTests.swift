@@ -306,7 +306,7 @@ final class SuperJSONAndTRPCTests: XCTestCase {
     @MainActor
     func testModelAccentDistinctFamilies() {
         let darkTheme = AppTheme.resolve(preset: .porcelain, colorScheme: .dark)
-        let claude = ModelAccent.resolve(modelId: "group/claude-opus-5-5", theme: darkTheme)
+        let claude = ModelAccent.resolve(modelId: "group/claude-opus-5-6", theme: darkTheme)
         let gpt = ModelAccent.resolve(modelId: "group/gpt-6.3-astra", theme: darkTheme)
         let gemini = ModelAccent.resolve(modelId: "group/gemini-4-neon", theme: darkTheme)
         let deepseek = ModelAccent.resolve(modelId: "group/deepseek-flash", theme: darkTheme)
