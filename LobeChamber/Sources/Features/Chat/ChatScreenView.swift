@@ -261,11 +261,15 @@ struct ChatScreenView: View {
     }
 
     private var headerTitleBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
+        let modelAccent = ModelAccent.resolve(modelId: appState.activeModel?.id, theme: theme)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if appState.activeModel != nil {
+                    ModelAccentDot(accent: modelAccent, size: 6.5, glowing: appState.isCurrentChatRunning)
+                }
                 Text(currentTitle)
-                    .font(.system(size: 15.5, weight: .medium))
-                    .tracking(-0.1)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .tracking(-0.15)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .ocPulse(isNamingActiveTopic)

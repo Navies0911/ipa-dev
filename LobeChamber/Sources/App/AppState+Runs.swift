@@ -431,9 +431,8 @@ extension AppState {
         guard let tid = activeTopicId else { return }
         let agentId = activeTopic?.agentId ?? activeAgentId
         let idsToDelete = turn.sourceMessageIds.isEmpty ? [turn.id] : turn.sourceMessageIds
-        var current = messagesByTopic[tid] ?? []
-        let backup = current
-        current.removeAll { idsToDelete.contains($0.id) }
+        let backup = messagesByTopic[tid] ?? []
+        let current = MessageNormalizer.removingMessages(ids: Set(idsToDelete), in: backup)
         storeMessagesInMemory(current, forTopicId: tid)
         do {
             for mid in idsToDelete {
@@ -451,10 +450,12 @@ extension AppState {
         guard newIndex >= 0 && newIndex < turn.branchCount else { return }
         let agentId = activeTopic?.agentId ?? activeAgentId
         if let holderId = turn.branchHolderId {
-            var current = messagesByTopic[tid] ?? []
-            if let idx = current.firstIndex(where: { $0.id == holderId }) {
-                current[idx].activeBranchIndex = newIndex
-                storeMessagesInMemory(current, forTopicId: tid)
+            let current = messagesByTopic[tid] ?? []
+            if MessageNormalizer.findMessage(id: holderId, in: current) != nil {
+                let updated = MessageNormalizer.updatingMessage(id: holderId, in: current) {
+                    $0.activeBranchIndex = newIndex
+                }
+                storeMessagesInMemory(updated, forTopicId: tid)
             }
             try? await api.updateMessageMetadata(
                 id: holderId,
@@ -504,13 +505,12 @@ extension AppState {
         isSavingEdit = true
         editError = nil
 
-        // Update in memory immediately for instant feedback
-        var updated = backup
-        if let idx = updated.firstIndex(where: { $0.id == msgId }) {
-            updated[idx].content = trimmed
-            updated[idx].updatedAt = Date()
-            storeMessagesInMemory(updated, forTopicId: tid)
+        // Update in memory immediately for instant feedback (supports messages inside compressedMessages)
+        let updated = MessageNormalizer.updatingMessage(id: msgId, in: backup) {
+            $0.content = trimmed
+            $0.updatedAt = Date()
         }
+        storeMessagesInMemory(updated, forTopicId: tid)
 
         do {
             try await api.updateMessage(
@@ -1111,13 +1111,14 @@ extension AppState {
                 ))
             }
             if let remoteMessages {
-                let recentUser = remoteMessages.reversed().first { msg in
+                let flatRemote = MessageNormalizer.flattenRaw(remoteMessages)
+                let recentUser = flatRemote.reversed().first { msg in
                     msg.role == "user"
                         && (msg.createdAt ?? .distantPast) >= cutoff
                         && (trimmedPrompt.isEmpty || msg.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrompt)
                 }
-                let recentAssistant = remoteMessages.reversed().first { msg in
-                    (msg.role == "assistant" || msg.role == "assistantGroup")
+                let recentAssistant = flatRemote.reversed().first { msg in
+                    msg.role == "assistant"
                         && (msg.createdAt ?? .distantPast) >= cutoff
                 }
                 if recentUser != nil && (recentAssistant != nil || request.steer) {
@@ -1163,7 +1164,7 @@ extension AppState {
                 return .found(ExecAgentResponse(operationId: "", topicId: topic.id))
             }
             if let msgs = try? await api.getMessages(agentId: request.agentId, topicId: topic.id),
-               msgs.contains(where: { $0.role == "user" && $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrompt }) {
+               MessageNormalizer.flattenRaw(msgs).contains(where: { $0.role == "user" && $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedPrompt }) {
                 return .found(ExecAgentResponse(operationId: "", topicId: topic.id))
             }
         }
@@ -1459,13 +1460,7 @@ extension AppState {
                         break
                     }
                     let rawPersisted = (self.messagesByTopic[topicId] ?? []).filter { !$0.id.hasPrefix("local-") }
-                    var flatPersisted: [ChatMessage] = []
-                    for msg in rawPersisted {
-                        flatPersisted.append(msg)
-                        if !msg.children.isEmpty {
-                            flatPersisted.append(contentsOf: msg.children)
-                        }
-                    }
+                    let flatPersisted = MessageNormalizer.flattenRaw(rawPersisted)
                     let isMeaningful: (ChatMessage) -> Bool = { m in
                         let trimmed = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
                         let hasText = !trimmed.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmed)
@@ -1475,14 +1470,29 @@ extension AppState {
                         flatPersisted.contains { $0.id == eid && isMeaningful($0) }
                     } ?? false
                     let hasNewAssistant = flatPersisted.contains {
-                        ($0.role == "assistant" || $0.role == "assistantGroup")
+                        $0.role == "assistant"
                             && ($0.createdAt ?? $0.updatedAt ?? .distantPast) >= runStartedAt.addingTimeInterval(-5)
                             && isMeaningful($0)
                     }
                     let hasNewBranchChild = expectedBranchParent.map { pid in
                         flatPersisted.contains { $0.parentId == pid && $0.role == "assistant" && isMeaningful($0) }
                     } ?? false
-                    if hasExpectedId || hasNewAssistant || hasNewBranchChild {
+                    let hasNormalizedAssistant: Bool = {
+                        let normalized = MessageNormalizer.normalize(rawPersisted)
+                        guard let lastTurn = normalized.last, lastTurn.role == "assistant" else { return false }
+                        let trimmed = lastTurn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasText = !trimmed.isEmpty && !MessageNormalizer.isLoadingPlaceholder(trimmed)
+                        let meaningful = hasText || !lastTurn.tools.isEmpty || lastTurn.errorMessage != nil
+                        guard meaningful else { return false }
+                        if let eid = expectedAssistantId, lastTurn.id == eid || lastTurn.sourceMessageIds.contains(eid) {
+                            return true
+                        }
+                        if let created = lastTurn.createdAt, created >= runStartedAt.addingTimeInterval(-5) {
+                            return true
+                        }
+                        return false
+                    }()
+                    if hasExpectedId || hasNewAssistant || hasNewBranchChild || hasNormalizedAssistant {
                         foundReply = true
                         break
                     }
@@ -1778,13 +1788,16 @@ extension AppState {
         agentId: String?
     ) {
         var current = messagesByTopic[topicId] ?? []
-        if let eid = expectedAssistantId, let idx = current.firstIndex(where: { $0.id == eid }) {
-            current[idx].content = content
-            if let reasoning { current[idx].reasoning = MessageReasoning(content: reasoning) }
-            storeMessagesInMemory(current, forTopicId: topicId)
+        if let eid = expectedAssistantId, MessageNormalizer.findMessage(id: eid, in: current) != nil {
+            let updated = MessageNormalizer.updatingMessage(id: eid, in: current) {
+                $0.content = content
+                if let reasoning { $0.reasoning = MessageReasoning(content: reasoning) }
+            }
+            storeMessagesInMemory(updated, forTopicId: topicId)
             return
         }
-        let parentId = branchParentId ?? current.last(where: { $0.role == "user" })?.id ?? current.last?.id
+        let flat = MessageNormalizer.flattenRaw(current)
+        let parentId = branchParentId ?? flat.last(where: { $0.role == "user" })?.id ?? flat.last?.id
         let fallbackId = expectedAssistantId?.isEmpty == false ? expectedAssistantId! : "local-assistant-\(operationId)"
         let fallback = ChatMessage(
             id: fallbackId,
@@ -1802,7 +1815,7 @@ extension AppState {
     }
 
     private func preservedAttachmentIds(forMessageId messageId: String, inTopicId topicId: String) -> [String] {
-        guard let msg = (messagesByTopic[topicId] ?? []).first(where: { $0.id == messageId }) else {
+        guard let msg = MessageNormalizer.findMessage(id: messageId, in: messagesByTopic[topicId] ?? []) else {
             return []
         }
         let rawIds = msg.fileList.map(\.id) + msg.imageList.map(\.id)
@@ -1815,12 +1828,15 @@ extension AppState {
     }
 
     private func preparePendingBranch(forUserMessageId messageId: String, topicId: String) -> Int {
-        var current = messagesByTopic[topicId] ?? []
-        let existingChildren = current.filter { $0.parentId == messageId && $0.role != "tool" }
+        let current = messagesByTopic[topicId] ?? []
+        let flat = MessageNormalizer.flattenRaw(current)
+        let existingChildren = flat.filter { $0.parentId == messageId && $0.role != "tool" }
         let nextIdx = existingChildren.count
-        if let idx = current.firstIndex(where: { $0.id == messageId }) {
-            current[idx].activeBranchIndex = nextIdx
-            storeMessagesInMemory(current, forTopicId: topicId)
+        if MessageNormalizer.findMessage(id: messageId, in: current) != nil {
+            let updated = MessageNormalizer.updatingMessage(id: messageId, in: current) {
+                $0.activeBranchIndex = nextIdx
+            }
+            storeMessagesInMemory(updated, forTopicId: topicId)
         }
         pendingBranchParentIds[topicId] = messageId
         return nextIdx

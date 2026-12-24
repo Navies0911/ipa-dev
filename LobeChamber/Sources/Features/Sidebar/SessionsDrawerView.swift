@@ -3,31 +3,17 @@ import SwiftUI
 struct SessionsDrawerView: View {
     @Bindable var appState: AppState
     @Environment(\.appTheme) private var theme
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
-    private static let defaultRecentGroupLimit = 6
-    private static let defaultPinnedLimit = 5
-    private static let defaultProjectLimit = 6
-
-    private enum RecentDateGroup: String, CaseIterable, Hashable, Identifiable {
-        case today, yesterday, week, month, older
-        var id: String { rawValue }
-        var label: String {
-            switch self {
-            case .today: return "今天"
-            case .yesterday: return "昨天"
-            case .week: return "7 天内"
-            case .month: return "30 天内"
-            case .older: return "更早"
-            }
-        }
-    }
+    private static let defaultRecentGroupLimit = 12
+    private static let defaultPinnedLimit = 6
+    private static let defaultProjectLimit = 8
 
     @State private var bucketToggles: [TopicStatusBucket: Bool] = [:]
-    @State private var dateGroupToggles: [RecentDateGroup: Bool] = [:]
+    @State private var ageBucketToggles: [TopicAgeBucket: Bool] = [:]
     @State private var projectToggles: [String: Bool] = [:]
     @State private var unassignedCollapsedOverride: Bool? = nil
     @State private var expandedRowGroups: Set<String> = []
-    @State private var isDevicesExpanded: Bool = false
     @State private var renamingTopic: TopicItem?
     @State private var renameText: String = ""
     @State private var deletingTopic: TopicItem?
@@ -38,8 +24,8 @@ struct SessionsDrawerView: View {
             if appState.isOffline {
                 offlineStrip
             }
+            primaryActionsBar
             DeviceStripView(appState: appState)
-                .padding(.top, 4)
                 .padding(.bottom, 10)
             modePickerRow
             topicListScroll
@@ -81,31 +67,52 @@ struct SessionsDrawerView: View {
         }
     }
 
-    // MARK: - 56pt Header
+    // MARK: - 56pt Brand Header (aligned with Lotus Studio Web)
     private var headerBar: some View {
         MobileHeaderBar(backgroundColor: theme.bgSidebar, showDivider: false) {
-            HStack(spacing: 8) {
-                BrandMark(size: 22)
-                    .foregroundStyle(theme.accentPrimary)
-                Text("LobeChamber")
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    theme.accentPrimary.opacity(theme.isDark ? 0.22 : 0.14),
+                                    theme.accentPrimary.opacity(theme.isDark ? 0.10 : 0.06),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(theme.accentPrimary.opacity(theme.isDark ? 0.28 : 0.18), lineWidth: OCMetrics.hairline)
+                        }
+                    BrandMark(size: 18)
+                        .foregroundStyle(theme.accentPrimary)
+                }
+                .frame(width: 28, height: 28)
+
+                Text("Lotus Studio")
                     .font(.system(size: 15.5, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
             }
-            .padding(.leading, 2)
+            .padding(.leading, 4)
         } center: {
             EmptyView()
         } trailing: {
             HStack(spacing: 2) {
-                headerIconButton("magnifyingglass", label: "搜索") {
-                    appState.isSearchPresented = true
-                }
-                headerIconButton("square.and.pencil", label: "新建对话") {
-                    appState.startNewChat()
-                }
                 headerIconButton("gearshape", label: "设置") {
                     appState.isSettingsPresented = true
+                }
+                if sizeClass != .regular {
+                    headerIconButton("sidebar.left", label: "收起边栏") {
+                        withAnimation(OCMotion.layout) {
+                            appState.isLeftDrawerOpen = false
+                        }
+                        appState.hapticSelectionNonce &+= 1
+                    }
                 }
             }
         }
@@ -114,13 +121,52 @@ struct SessionsDrawerView: View {
     private func headerIconButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .regular))
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 36, height: 36)
+                .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    // MARK: - Primary Actions (New Chat + Search matching Web)
+    private var primaryActionsBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                appState.startNewChat()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(theme.accentPrimary)
+                    Text("新建对话")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .ocSurfaceButton(cornerRadius: 12)
+            }
+            .buttonStyle(OCTactileButtonStyle(pressedScale: 0.98))
+            .accessibilityLabel("新建对话")
+
+            Button {
+                appState.isSearchPresented = true
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: 38, height: 38)
+                    .ocTile(cornerRadius: 12)
+            }
+            .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+            .accessibilityLabel("搜索历史消息")
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     private var offlineStrip: some View {
@@ -142,11 +188,11 @@ struct SessionsDrawerView: View {
         .padding(.vertical, 8)
         .background(theme.statusAttentionBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.horizontal, 12)
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
     }
 
     private var modePickerRow: some View {
-        HStack {
+        HStack(spacing: 8) {
             SegmentedPill(
                 options: SidebarGroupMode.allCases,
                 selection: Binding(
@@ -156,18 +202,22 @@ struct SessionsDrawerView: View {
                         appState.updateSettings { $0.defaultGroupMode = mode }
                         appState.hapticSelectionNonce &+= 1
                     }
-                )
+                ),
+                fullWidth: true
             ) { $0.title }
-            Spacer()
+
             if appState.groupMode == .project {
                 Button {
                     appState.isNewProjectSheetPresented = true
                 } label: {
-                    Label("新建项目", systemImage: "folder.badge.plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(theme.accentPrimary)
+                        .frame(width: 36, height: 36)
+                        .ocSurfaceButton(cornerRadius: 12)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("新建项目")
             }
         }
         .padding(.horizontal, 12)
@@ -188,11 +238,11 @@ struct SessionsDrawerView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
             }
-            devicesSection
-                .padding(.top, 16)
+            Color.clear
+                .frame(height: 12)
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 16, trailing: 10))
+                .listRowInsets(EdgeInsets())
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -202,24 +252,26 @@ struct SessionsDrawerView: View {
         }
     }
 
-    // MARK: - Status Mode (NO duplicate top running box!)
+    // MARK: - Status Mode (Flat 2-bucket history: 近 7 天 / 7 天前, zero nested wrapper)
     @ViewBuilder
     private var statusGroupedContent: some View {
         let effective = appState.effectiveTopicsForGrouping()
         let sections = TopicGrouping.groupByStatus(topics: effective, liveRuns: appState.liveRuns)
+        let activeSpecialSections = sections.filter { $0.bucket != .recent }
+        let recentItems = sections.first(where: { $0.bucket == .recent })?.items ?? []
+        let ageSections = TopicGrouping.groupRecentByAge(topics: recentItems, liveRuns: appState.liveRuns)
+        let hasWithin7d = ageSections.contains(where: { $0.ageBucket == .within7d })
 
-        if sections.isEmpty {
+        if activeSpecialSections.isEmpty && ageSections.isEmpty {
             emptyListPlaceholder
         } else {
-            ForEach(sections) { section in
+            ForEach(activeSpecialSections) { section in
                 let isCollapsed = isBucketCollapsed(section)
                 statusSectionHeader(section: section, isCollapsed: isCollapsed)
-                    .padding(.top, section.id == sections.first?.id ? 4 : 14)
+                    .padding(.top, section.id == activeSpecialSections.first?.id ? 4 : 12)
 
                 if !isCollapsed {
-                    if section.bucket == .recent {
-                        recentSubgroupedRows(section.items)
-                    } else if section.bucket == .pinned {
+                    if section.bucket == .pinned {
                         cappedTopicRows(
                             items: section.items,
                             groupKey: "bucket-pinned",
@@ -233,6 +285,22 @@ struct SessionsDrawerView: View {
                     }
                 }
             }
+
+            ForEach(ageSections) { ageSection in
+                let isFirstTopSection = activeSpecialSections.isEmpty && ageSection.id == ageSections.first?.id
+                let isCollapsed = isAgeSectionCollapsed(ageSection, hasWithin7d: hasWithin7d)
+                ageSectionHeader(section: ageSection, isCollapsed: isCollapsed)
+                    .padding(.top, isFirstTopSection ? 4 : 12)
+
+                if !isCollapsed {
+                    cappedTopicRows(
+                        items: ageSection.items,
+                        groupKey: "age-\(ageSection.ageBucket.rawValue)",
+                        limit: Self.defaultRecentGroupLimit,
+                        showProjectPill: true
+                    )
+                }
+            }
         }
     }
 
@@ -241,10 +309,27 @@ struct SessionsDrawerView: View {
             return explicit
         }
         if section.bucket == .failed {
-            let hasActive = section.items.contains { $0.id == appState.activeTopicId }
+            let hasActive = section.items.contains { $0.id == appState.activeTopicId || $0.id == appState.activeDraftKey }
             return !hasActive && section.items.count > 2
         }
         return false
+    }
+
+    private func isAgeSectionCollapsed(_ section: TopicAgeSection, hasWithin7d: Bool) -> Bool {
+        if let explicit = ageBucketToggles[section.ageBucket] {
+            return explicit
+        }
+        if section.ageBucket == .within7d {
+            return false
+        }
+        // `7 天前` collapsed by default unless it holds the active topic or `近 7 天` is empty
+        if !hasWithin7d {
+            return false
+        }
+        let hasActive = section.items.contains {
+            $0.id == appState.activeTopicId || $0.id == appState.activeDraftKey
+        }
+        return !hasActive
     }
 
     private func statusSectionHeader(section: TopicStatusSection, isCollapsed: Bool) -> some View {
@@ -255,84 +340,56 @@ struct SessionsDrawerView: View {
             appState.hapticSelectionNonce &+= 1
         } label: {
             HStack(spacing: 6) {
-                Text(bucketLabel(section.bucket))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(bucketCaptionColor(section.bucket))
-                Text("\(section.items.count)")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.textMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(theme.bgTileInset, in: Capsule())
-                Spacer()
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(theme.textMuted)
+                    .frame(width: 10)
+                Text(bucketLabel(section.bucket))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(bucketCaptionColor(section.bucket))
+                Spacer()
+                Text("\(section.items.count)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 1.5)
+                    .background(theme.bgTileInset, in: Capsule())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private func isDateGroupCollapsed(_ group: DateBucket, firstKey: RecentDateGroup?) -> Bool {
-        if let explicit = dateGroupToggles[group.key] {
-            return explicit
-        }
-        if group.key == .today || group.key == firstKey {
-            return false
-        }
-        if group.items.contains(where: { $0.id == appState.activeTopicId }) {
-            return false
-        }
-        return true
-    }
-
-    @ViewBuilder
-    private func recentSubgroupedRows(_ items: [TopicItem]) -> some View {
-        let grouped = splitRecentByDate(items)
-        let firstKey = grouped.first?.key
-        ForEach(grouped) { group in
-            let isCollapsed = isDateGroupCollapsed(group, firstKey: firstKey)
-            Button {
-                withAnimation(OCMotion.layout) {
-                    dateGroupToggles[group.key] = !isCollapsed
-                }
-                appState.hapticSelectionNonce &+= 1
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.textMuted.opacity(0.85))
-                        .frame(width: 10)
-                    Text(group.key.label)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                    Text("\(group.items.count)")
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
-                        .foregroundStyle(theme.textMuted.opacity(0.85))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 0.5)
-                        .background(theme.bgTileInset.opacity(0.85), in: Capsule())
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, group.key == firstKey ? 4 : 8)
-                .padding(.bottom, 4)
-                .contentShape(Rectangle())
+    private func ageSectionHeader(section: TopicAgeSection, isCollapsed: Bool) -> some View {
+        Button {
+            withAnimation(OCMotion.layout) {
+                ageBucketToggles[section.ageBucket] = !isCollapsed
             }
-            .buttonStyle(.plain)
-
-            if !isCollapsed {
-                cappedTopicRows(
-                    items: group.items,
-                    groupKey: "date-\(group.key.rawValue)",
-                    limit: Self.defaultRecentGroupLimit,
-                    showProjectPill: true
-                )
+            appState.hapticSelectionNonce &+= 1
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+                    .frame(width: 10)
+                Text(section.ageBucket.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+                Spacer()
+                Text("\(section.items.count)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 1.5)
+                    .background(theme.bgTileInset, in: Capsule())
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -346,7 +403,7 @@ struct SessionsDrawerView: View {
         let visible: [TopicItem] = {
             if isExpanded || items.count <= limit { return items }
             var head = Array(items.prefix(limit))
-            if let activeId = appState.activeTopicId,
+            if let activeId = appState.activeTopicId ?? appState.activeDraftKey,
                !head.contains(where: { $0.id == activeId }),
                let activeItem = items.first(where: { $0.id == activeId }) {
                 head.insert(activeItem, at: 0)
@@ -372,9 +429,14 @@ struct SessionsDrawerView: View {
                     Text("展开其余 \(hiddenCount) 条")
                         .font(.system(size: 11.5, weight: .medium))
                     Spacer()
+                    Text("+\(hiddenCount)")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(theme.bgTileInset, in: Capsule())
                 }
                 .foregroundStyle(theme.textMuted)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(theme.bgTile.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
@@ -397,7 +459,7 @@ struct SessionsDrawerView: View {
                     Spacer()
                 }
                 .foregroundStyle(theme.textMuted)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
@@ -455,32 +517,33 @@ struct SessionsDrawerView: View {
                     appState.hapticSelectionNonce &+= 1
                 } label: {
                     HStack(spacing: 6) {
+                        Image(systemName: unassignedCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.textMuted)
+                            .frame(width: 10)
                         Image(systemName: "tray")
                             .font(.system(size: 12))
                             .foregroundStyle(theme.textMuted)
                         Text("未归类")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.textMuted)
-                        Text("\(unassigned.count)")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .foregroundStyle(theme.textMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(theme.bgTileInset, in: Capsule())
                         if unassignedCollapsed && !dots.isEmpty {
                             OCActivityDots(dots: dots)
                         }
                         Spacer()
-                        Image(systemName: unassignedCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 10.5))
+                        Text("\(unassigned.count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(theme.textMuted)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(theme.bgTileInset, in: Capsule())
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 14)
+                .padding(.top, 12)
 
                 if !unassignedCollapsed {
                     cappedTopicRows(
@@ -529,19 +592,19 @@ struct SessionsDrawerView: View {
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.textSecondary)
                     Text(project.name)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
-                    Text("\(count)")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(theme.textMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(theme.bgTileInset, in: Capsule())
                     if isCollapsed && !dots.isEmpty {
                         OCActivityDots(dots: dots)
                     }
                     Spacer(minLength: 4)
+                    Text("\(count)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 1.5)
+                        .background(theme.bgTileInset, in: Capsule())
                 }
                 .contentShape(Rectangle())
             }
@@ -553,12 +616,12 @@ struct SessionsDrawerView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(theme.textMuted)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("在项目中新建对话")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .contextMenu {
             Button {
@@ -595,100 +658,9 @@ struct SessionsDrawerView: View {
         )
     }
 
-    // MARK: - Compact Collapsible Devices Section
-    private var devicesSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            OCHairline()
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-            Button {
-                withAnimation(OCMotion.layout) { isDevicesExpanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("设备")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                    Text("\(appState.devices.filter(\.online).count)/\(appState.devices.count)")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(theme.textMuted)
-                    Spacer()
-                    Image(systemName: isDevicesExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(theme.textMuted)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isDevicesExpanded {
-                if appState.devices.isEmpty {
-                    Button {
-                        appState.isDevicesSheetPresented = true
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.system(size: 13))
-                                .foregroundStyle(theme.textMuted)
-                            Text("暂无已连接设备 · 查看连接方式")
-                                .font(.system(size: 13))
-                                .foregroundStyle(theme.textMuted)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 38)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    ForEach(appState.devices) { device in
-                        Button {
-                            guard device.online else { return }
-                            appState.openWorkspace(for: device.deviceId)
-                        } label: {
-                            HStack(spacing: 8) {
-                                OCStatusDot(
-                                    color: device.online ? theme.statusCompleted : theme.textSeparator,
-                                    size: 7,
-                                    isHollow: !device.online
-                                )
-                                Text(device.displayName)
-                                    .font(.system(size: 13.5))
-                                    .foregroundStyle(device.online ? theme.textPrimary : theme.textMuted)
-                                    .lineLimit(1)
-                                Spacer()
-                                if device.online {
-                                    Text("在线")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(theme.statusCompleted)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(theme.statusCompletedBg, in: Capsule())
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(theme.textSeparator)
-                                } else {
-                                    Text("离线")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(theme.textMuted)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 40)
-                            .contentShape(Rectangle())
-                            .opacity(device.online ? 1.0 : 0.45)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!device.online)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Drawer Footer (Account + Context/Memory)
+    // MARK: - Drawer Footer (Account + Theme Toggle + Context/Memory)
     private var drawerFooter: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if let user = appState.currentUser {
                 Button {
                     appState.isSettingsPresented = true
@@ -699,13 +671,16 @@ struct SessionsDrawerView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(theme.accentPrimary)
                             .frame(width: 26, height: 26)
-                            .background(theme.accentPrimary.opacity(theme.isDark ? 0.16 : 0.10), in: Circle())
+                            .background(theme.accentSoftBg, in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(theme.accentPrimary.opacity(0.28), lineWidth: OCMetrics.hairline)
+                            }
                         Text(user.email ?? user.displayName)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 4)
                     .frame(minHeight: 36)
                     .contentShape(Rectangle())
                 }
@@ -714,6 +689,17 @@ struct SessionsDrawerView: View {
             }
 
             Spacer(minLength: 4)
+
+            footerShortcut(
+                icon: theme.isDark ? "sun.max" : "moon",
+                label: theme.isDark ? "切换浅色外观" : "切换深色外观",
+                badge: 0
+            ) {
+                appState.updateSettings { s in
+                    s.appearanceMode = theme.isDark ? .light : .dark
+                }
+                appState.hapticSelectionNonce &+= 1
+            }
 
             footerShortcut(icon: "books.vertical", label: "知识与记忆", badge: 0) {
                 appState.isContextSheetPresented = true
@@ -727,7 +713,7 @@ struct SessionsDrawerView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 14))
+                    .font(.system(size: 13.5, weight: .medium))
                 if badge > 0 {
                     Text("\(badge)")
                         .font(.system(size: 11.5, weight: .medium).monospacedDigit())
@@ -735,10 +721,10 @@ struct SessionsDrawerView: View {
             }
             .foregroundStyle(theme.textSecondary)
             .padding(.horizontal, 9)
-            .frame(minHeight: 36)
-            .background(theme.bgTile, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(minHeight: 34)
+            .ocTile(cornerRadius: 10)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.94))
         .accessibilityLabel(label)
     }
 
@@ -750,7 +736,7 @@ struct SessionsDrawerView: View {
             Text("暂无对话")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
-            Text("点击右上角开始新对话")
+            Text("点击上方「新建对话」开始")
                 .font(.system(size: 12.5))
                 .foregroundStyle(theme.textMuted)
         }
@@ -766,7 +752,7 @@ struct SessionsDrawerView: View {
         case .unread: return "新完成"
         case .failed: return "失败"
         case .pinned: return "已置顶"
-        case .recent: return "最近对话"
+        case .recent: return "近 7 天"
         }
     }
 
@@ -778,45 +764,5 @@ struct SessionsDrawerView: View {
         case .failed: return theme.statusError
         case .pinned, .recent: return theme.textMuted
         }
-    }
-
-    private struct DateBucket: Identifiable {
-        let key: RecentDateGroup
-        let items: [TopicItem]
-        var id: RecentDateGroup { key }
-    }
-
-    private func splitRecentByDate(_ items: [TopicItem]) -> [DateBucket] {
-        let calendar = Calendar.current
-        let now = Date()
-        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: now)
-        let thirtyDaysAgo = calendar.date(byAdding: .day, value: -30, to: now)
-        var today: [TopicItem] = []
-        var yesterday: [TopicItem] = []
-        var week: [TopicItem] = []
-        var month: [TopicItem] = []
-        var older: [TopicItem] = []
-
-        for item in items {
-            let date = item.updatedAt ?? item.createdAt ?? .distantPast
-            if calendar.isDateInToday(date) {
-                today.append(item)
-            } else if calendar.isDateInYesterday(date) {
-                yesterday.append(item)
-            } else if let sevenDaysAgo, date >= sevenDaysAgo {
-                week.append(item)
-            } else if let thirtyDaysAgo, date >= thirtyDaysAgo {
-                month.append(item)
-            } else {
-                older.append(item)
-            }
-        }
-        var result: [DateBucket] = []
-        if !today.isEmpty { result.append(DateBucket(key: .today, items: today)) }
-        if !yesterday.isEmpty { result.append(DateBucket(key: .yesterday, items: yesterday)) }
-        if !week.isEmpty { result.append(DateBucket(key: .week, items: week)) }
-        if !month.isEmpty { result.append(DateBucket(key: .month, items: month)) }
-        if !older.isEmpty { result.append(DateBucket(key: .older, items: older)) }
-        return result
     }
 }

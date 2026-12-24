@@ -69,6 +69,19 @@ struct EmptyChatView: View {
             theme.ambientGlow
                 .allowsHitTesting(false)
 
+            if theme.preset == .studio {
+                RadialGradient(
+                    colors: [
+                        Color(hex: "#6366F1", opacity: theme.isDark ? 0.09 : 0.045),
+                        .clear,
+                    ],
+                    center: UnitPoint(x: 0.78, y: 0.24),
+                    startRadius: 10,
+                    endRadius: 280
+                )
+                .allowsHitTesting(false)
+            }
+
             VStack(spacing: 0) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 24) {

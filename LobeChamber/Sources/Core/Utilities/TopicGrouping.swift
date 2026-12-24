@@ -1,5 +1,30 @@
 import Foundation
 
+enum TopicAgeBucket: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case within7d
+    case older7d
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .within7d: return "近 7 天"
+        case .older7d: return "7 天前"
+        }
+    }
+}
+
+struct TopicAgeSection: Hashable, Sendable, Identifiable {
+    var id: TopicAgeBucket { ageBucket }
+    var ageBucket: TopicAgeBucket
+    var items: [TopicItem]
+
+    init(ageBucket: TopicAgeBucket, items: [TopicItem]) {
+        self.ageBucket = ageBucket
+        self.items = items
+    }
+}
+
 struct TopicStatusSection: Hashable, Sendable, Identifiable {
     var id: TopicStatusBucket { bucket }
     var bucket: TopicStatusBucket
@@ -33,6 +58,9 @@ struct ProjectActivityDots: Hashable, Sendable {
 }
 
 enum TopicGrouping {
+    /// Rolling 7-day window (7 × 24h) matching Lotus Studio Web's 2-bucket cutoff.
+    static let sevenDaysInterval: TimeInterval = 7 * 24 * 60 * 60
+
     private static let bucketOrder: [TopicStatusBucket] = [
         .attention,
         .running,
@@ -168,6 +196,65 @@ enum TopicGrouping {
                 .map(\.0)
             return TopicStatusSection(bucket: bucket, items: sorted)
         }
+    }
+
+    static func ageBucket(
+        for topic: TopicItem,
+        liveRun: LiveRunState? = nil,
+        now: Date = Date()
+    ) -> TopicAgeBucket {
+        let ts = bestTimestamp(topic: topic, run: liveRun)
+        let cutoff = now.timeIntervalSince1970 - sevenDaysInterval
+        return ts >= cutoff ? .within7d : .older7d
+    }
+
+    /// Splits recent history into ONLY two flat buckets matching Lotus Studio Web:
+    /// `近 7 天` (`within7d`, updated within rolling 7×24h) and `7 天前` (`older7d`).
+    static func groupRecentByAge(
+        topics: [TopicItem],
+        liveRuns: [String: LiveRunState] = [:],
+        now: Date = Date()
+    ) -> [TopicAgeSection] {
+        var runByTopicId: [String: LiveRunState] = [:]
+        for (key, run) in liveRuns {
+            runByTopicId[key] = run
+            if !run.topicId.isEmpty {
+                runByTopicId[run.topicId] = run
+            }
+        }
+
+        let cutoff = now.timeIntervalSince1970 - sevenDaysInterval
+        var within: [(TopicItem, TimeInterval)] = []
+        var older: [(TopicItem, TimeInterval)] = []
+        var seenIds = Set<String>()
+
+        for topic in topics {
+            guard !topic.id.isEmpty, seenIds.insert(topic.id).inserted else { continue }
+            let ts = bestTimestamp(topic: topic, run: runByTopicId[topic.id])
+            if ts >= cutoff {
+                within.append((topic, ts))
+            } else {
+                older.append((topic, ts))
+            }
+        }
+
+        let sortPairs: ([(TopicItem, TimeInterval)]) -> [TopicItem] = { pairs in
+            pairs
+                .sorted { lhs, rhs in
+                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                    return lhs.0.id < rhs.0.id
+                }
+                .map(\.0)
+        }
+
+        var sections: [TopicAgeSection] = []
+        if !within.isEmpty {
+            sections.append(TopicAgeSection(ageBucket: .within7d, items: sortPairs(within)))
+        }
+        if !older.isEmpty {
+            sections.append(TopicAgeSection(ageBucket: .older7d, items: sortPairs(older)))
+        }
+        return sections
     }
 
     static func activityDots(

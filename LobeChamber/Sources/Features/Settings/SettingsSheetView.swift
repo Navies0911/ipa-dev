@@ -129,8 +129,8 @@ struct SettingsSheetView: View {
                 Text("主题风格")
                     .font(.system(size: 14))
                 HStack(spacing: 10) {
-                    themeSwatchCard(preset: .porcelain, title: "Porcelain", subtitle: "暖纸 × 曜石")
-                    themeSwatchCard(preset: .studio, title: "Studio", subtitle: "冷瓷 × 石墨")
+                    themeSwatchCard(preset: .studio, title: "Studio", subtitle: "曜石暗色 × 暖瓷白")
+                    themeSwatchCard(preset: .porcelain, title: "Porcelain", subtitle: "暖纸 × 琥珀棕")
                 }
             }
             .padding(.vertical, 4)

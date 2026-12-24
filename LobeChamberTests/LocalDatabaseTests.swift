@@ -89,4 +89,68 @@ final class LocalDatabaseTests: XCTestCase {
         let loadedDevices = try await db.loadDevices()
         XCTAssertEqual(loadedDevices.first?.deviceId, "dev_online")
     }
+
+    func testCompressedGroupAndEmbeddedToolResultRoundTripInSQLite() async throws {
+        let db = try LocalDatabase.makeInMemory()
+        let t0 = Date(timeIntervalSince1970: 1_766_510_000)
+
+        let compressedGroup = ChatMessage(
+            id: "mg_sql_1",
+            role: "compressedGroup",
+            content: "Earlier summary",
+            createdAt: t0.addingTimeInterval(5),
+            topicId: "t_comp",
+            lastMessageId: "a1",
+            compressedMessages: [
+                ChatMessage(id: "u1", role: "user", content: "What is 2+2?", createdAt: t0, topicId: "t_comp"),
+                ChatMessage(
+                    id: "a1",
+                    role: "assistantGroup",
+                    content: "",
+                    createdAt: t0.addingTimeInterval(1),
+                    parentId: "u1",
+                    topicId: "t_comp",
+                    children: [
+                        ChatMessage(
+                            id: "a1",
+                            role: "assistant",
+                            content: "2+2 is 4.",
+                            createdAt: t0.addingTimeInterval(1),
+                            tools: [
+                                MessageToolCall(
+                                    id: "tc_sql",
+                                    identifier: "workspace",
+                                    apiName: "safe_calc",
+                                    resultMsgId: "msg_t_sql",
+                                    resultContent: "{\"result\":4}",
+                                    resultError: nil
+                                ),
+                            ]
+                        ),
+                    ]
+                ),
+            ],
+            compressedOmittedIds: [],
+            compressedTurnCount: 1
+        )
+        let followUpUser = ChatMessage(id: "u2", role: "user", content: "Multiply by 3", createdAt: t0.addingTimeInterval(10), parentId: "a1", topicId: "t_comp")
+        let followUpAssistant = ChatMessage(id: "a2", role: "assistant", content: "12.", createdAt: t0.addingTimeInterval(11), parentId: "u2", topicId: "t_comp")
+
+        try await db.saveMessages([compressedGroup, followUpUser, followUpAssistant], forTopicId: "t_comp")
+        let loaded = try await db.loadMessages(forTopicId: "t_comp")
+
+        XCTAssertEqual(loaded.count, 3)
+        XCTAssertEqual(loaded[0].role, "compressedGroup")
+        XCTAssertEqual(loaded[0].lastMessageId, "a1")
+        XCTAssertEqual(loaded[0].compressedTurnCount, 1)
+        XCTAssertEqual(loaded[0].compressedMessages.count, 2)
+
+        let turns = MessageNormalizer.normalize(loaded)
+        XCTAssertEqual(turns.map(\.role), ["user", "assistant", "user", "assistant"])
+        XCTAssertEqual(turns[0].content, "What is 2+2?")
+        XCTAssertEqual(turns[1].content, "2+2 is 4.")
+        XCTAssertEqual(turns[1].tools.first?.result, "{\"result\":4}")
+        XCTAssertEqual(turns[2].content, "Multiply by 3")
+        XCTAssertEqual(turns[3].content, "12.")
+    }
 }

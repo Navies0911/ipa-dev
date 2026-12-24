@@ -482,6 +482,8 @@ struct MessageToolCall: Codable, Hashable, Sendable, Identifiable {
     var arguments: String?
     var type: String?
     var resultMsgId: String?
+    var resultContent: String?
+    var resultError: String?
 
     init(
         id: String,
@@ -489,7 +491,9 @@ struct MessageToolCall: Codable, Hashable, Sendable, Identifiable {
         apiName: String,
         arguments: String? = nil,
         type: String? = nil,
-        resultMsgId: String? = nil
+        resultMsgId: String? = nil,
+        resultContent: String? = nil,
+        resultError: String? = nil
     ) {
         self.id = id
         self.identifier = identifier
@@ -497,12 +501,15 @@ struct MessageToolCall: Codable, Hashable, Sendable, Identifiable {
         self.arguments = arguments
         self.type = type
         self.resultMsgId = resultMsgId
+        self.resultContent = resultContent
+        self.resultError = resultError
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, identifier, apiName, arguments, type
         case resultMsgId
         case resultMsgIdSnake = "result_msg_id"
+        case result, resultContent, resultError
     }
 
     init(from decoder: Decoder) throws {
@@ -521,8 +528,39 @@ struct MessageToolCall: Codable, Hashable, Sendable, Identifiable {
             self.arguments = nil
         }
         self.type = try container.decodeIfPresent(String.self, forKey: .type)
-        self.resultMsgId = try container.decodeIfPresent(String.self, forKey: .resultMsgIdSnake)
+        var resolvedResultMsgId = try container.decodeIfPresent(String.self, forKey: .resultMsgIdSnake)
             ?? container.decodeIfPresent(String.self, forKey: .resultMsgId)
+        var resolvedContent = try? container.decodeIfPresent(String.self, forKey: .resultContent)
+        var resolvedError = try? container.decodeIfPresent(String.self, forKey: .resultError)
+
+        if let rawResult = try? container.decodeIfPresent(JSONValue.self, forKey: .result), rawResult != .null {
+            switch rawResult {
+            case .string(let s):
+                if resolvedContent == nil { resolvedContent = s }
+            case .object(let dict):
+                if resolvedResultMsgId == nil, let rid = dict["id"]?.stringValue, !rid.isEmpty {
+                    resolvedResultMsgId = rid
+                }
+                if resolvedContent == nil, let c = dict["content"], c != .null {
+                    resolvedContent = c.stringValue ?? c.jsonString()
+                }
+                if resolvedError == nil, let err = dict["error"], err != .null {
+                    resolvedError = err["message"]?.stringValue
+                        ?? err["error"]?.stringValue
+                        ?? err["body"]?["message"]?.stringValue
+                        ?? err.stringValue
+                        ?? err.jsonString()
+                }
+            default:
+                if resolvedContent == nil {
+                    resolvedContent = rawResult.jsonString()
+                }
+            }
+        }
+
+        self.resultMsgId = resolvedResultMsgId
+        self.resultContent = resolvedContent
+        self.resultError = resolvedError
     }
 
     func encode(to encoder: Encoder) throws {
@@ -533,6 +571,8 @@ struct MessageToolCall: Codable, Hashable, Sendable, Identifiable {
         try container.encodeIfPresent(arguments, forKey: .arguments)
         try container.encodeIfPresent(type, forKey: .type)
         try container.encodeIfPresent(resultMsgId, forKey: .resultMsgIdSnake)
+        try container.encodeIfPresent(resultContent, forKey: .resultContent)
+        try container.encodeIfPresent(resultError, forKey: .resultError)
     }
 }
 
@@ -712,6 +752,7 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
     var parentId: String?
     var topicId: String?
     var agentId: String?
+    var threadId: String?
     var toolCallId: String?
     var pluginIdentifier: String?
     var pluginApiName: String?
@@ -725,6 +766,11 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
     var usage: MessageUsage?
     var activeBranchIndex: Int?
     var children: [ChatMessage]
+    var lastMessageId: String?
+    var compressedMessages: [ChatMessage]
+    var compressedOmittedIds: [String]
+    var compressedTurnCount: Int?
+    var pinnedMessages: [ChatMessage]
 
     init(
         id: String,
@@ -737,6 +783,7 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         parentId: String? = nil,
         topicId: String? = nil,
         agentId: String? = nil,
+        threadId: String? = nil,
         toolCallId: String? = nil,
         pluginIdentifier: String? = nil,
         pluginApiName: String? = nil,
@@ -749,7 +796,12 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         errorMessage: String? = nil,
         usage: MessageUsage? = nil,
         activeBranchIndex: Int? = nil,
-        children: [ChatMessage] = []
+        children: [ChatMessage] = [],
+        lastMessageId: String? = nil,
+        compressedMessages: [ChatMessage] = [],
+        compressedOmittedIds: [String] = [],
+        compressedTurnCount: Int? = nil,
+        pinnedMessages: [ChatMessage] = []
     ) {
         self.id = id
         self.role = role
@@ -761,6 +813,7 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         self.parentId = parentId
         self.topicId = topicId
         self.agentId = agentId
+        self.threadId = threadId
         self.toolCallId = toolCallId
         self.pluginIdentifier = pluginIdentifier
         self.pluginApiName = pluginApiName
@@ -774,11 +827,18 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         self.usage = usage
         self.activeBranchIndex = activeBranchIndex
         self.children = children
+        self.lastMessageId = lastMessageId
+        self.compressedMessages = compressedMessages
+        self.compressedOmittedIds = compressedOmittedIds
+        self.compressedTurnCount = compressedTurnCount
+        self.pinnedMessages = pinnedMessages
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, content, createdAt, updatedAt
         case model, provider, parentId, topicId, agentId
+        case threadId
+        case threadIdSnake = "thread_id"
         case toolCallId
         case toolCallIdSnake = "tool_call_id"
         case plugin
@@ -790,12 +850,14 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         case usage
         case metadata, activeBranchIndex
         case children
+        case lastMessageId, compressedMessages, compressedOmittedIds, compressedTurnCount, pinnedMessages
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        self.role = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
+        let rawRole = (try? container.decodeIfPresent(String.self, forKey: .role))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.role = (rawRole?.isEmpty == false) ? rawRole! : "assistant"
         self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
         self.createdAt = try? container.decodeIfPresent(Date.self, forKey: .createdAt)
         self.updatedAt = try? container.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -804,6 +866,8 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         self.parentId = try container.decodeIfPresent(String.self, forKey: .parentId)
         self.topicId = try container.decodeIfPresent(String.self, forKey: .topicId)
         self.agentId = try container.decodeIfPresent(String.self, forKey: .agentId)
+        self.threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
+            ?? container.decodeIfPresent(String.self, forKey: .threadIdSnake)
 
         self.toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallIdSnake)
             ?? container.decodeIfPresent(String.self, forKey: .toolCallId)
@@ -885,6 +949,11 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         self.activeBranchIndex = (try? container.decodeIfPresent(Int.self, forKey: .activeBranchIndex))
             ?? metadata?["activeBranchIndex"]?.intValue
         self.children = (try? container.decodeIfPresent([ChatMessage].self, forKey: .children)) ?? []
+        self.lastMessageId = try? container.decodeIfPresent(String.self, forKey: .lastMessageId)
+        self.compressedMessages = (try? container.decodeIfPresent([ChatMessage].self, forKey: .compressedMessages)) ?? []
+        self.compressedOmittedIds = (try? container.decodeIfPresent([String].self, forKey: .compressedOmittedIds)) ?? []
+        self.compressedTurnCount = try? container.decodeIfPresent(Int.self, forKey: .compressedTurnCount)
+        self.pinnedMessages = (try? container.decodeIfPresent([ChatMessage].self, forKey: .pinnedMessages)) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -899,6 +968,7 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         try container.encodeIfPresent(parentId, forKey: .parentId)
         try container.encodeIfPresent(topicId, forKey: .topicId)
         try container.encodeIfPresent(agentId, forKey: .agentId)
+        try container.encodeIfPresent(threadId, forKey: .threadId)
         try container.encodeIfPresent(toolCallId, forKey: .toolCallId)
         try container.encodeIfPresent(pluginIdentifier, forKey: .pluginIdentifier)
         try container.encodeIfPresent(pluginApiName, forKey: .pluginApiName)
@@ -912,6 +982,11 @@ struct ChatMessage: Codable, Hashable, Sendable, Identifiable {
         try container.encodeIfPresent(usage, forKey: .usage)
         try container.encodeIfPresent(activeBranchIndex, forKey: .activeBranchIndex)
         if !children.isEmpty { try container.encode(children, forKey: .children) }
+        try container.encodeIfPresent(lastMessageId, forKey: .lastMessageId)
+        if !compressedMessages.isEmpty { try container.encode(compressedMessages, forKey: .compressedMessages) }
+        if !compressedOmittedIds.isEmpty { try container.encode(compressedOmittedIds, forKey: .compressedOmittedIds) }
+        try container.encodeIfPresent(compressedTurnCount, forKey: .compressedTurnCount)
+        if !pinnedMessages.isEmpty { try container.encode(pinnedMessages, forKey: .pinnedMessages) }
     }
 }
 

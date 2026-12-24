@@ -68,14 +68,20 @@ struct SessionRowView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(minHeight: 44)
+        .frame(minHeight: 42)
         .background(rowBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(theme.accentPrimary.opacity(theme.isDark ? 0.26 : 0.18), lineWidth: OCMetrics.hairline)
+            }
+        }
         .overlay(alignment: .leading) {
             if isSelected {
                 Capsule(style: .continuous)
                     .fill(theme.accentPrimary)
-                    .frame(width: 2.5, height: 20)
-                    .padding(.leading, 3)
+                    .frame(width: 2.5, height: 18)
+                    .padding(.leading, 3.5)
             }
         }
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

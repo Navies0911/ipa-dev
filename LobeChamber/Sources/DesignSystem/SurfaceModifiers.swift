@@ -221,17 +221,21 @@ private struct OCSurfaceFloatingModifier: ViewModifier {
     }
 }
 
-/// Flat borderless tone step for cards, grouped rows, and list tiles.
+/// Subtle bordered tone step for cards, grouped rows, and list tiles matching Web's dark/light depth.
 private struct OCTileModifier: ViewModifier {
     @Environment(\.appTheme) private var theme
     let cornerRadius: CGFloat
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .background(
-                theme.bgTile,
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
+            .background(theme.bgTile, in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    theme.isDark ? Color.white.opacity(0.065) : Color.black.opacity(0.055),
+                    lineWidth: OCMetrics.hairline
+                )
+            }
     }
 }
 

@@ -453,7 +453,8 @@ final class AppState {
     var activeTotalTokens: Int {
         let summed = activeNormalizedTurns.compactMap(\.usage?.totalTokens).reduce(0, +)
         if summed > 0 { return summed }
-        return activeTopic?.totalTokens ?? activeMessages.compactMap(\.usage?.totalTokens).reduce(0, +)
+        return activeTopic?.totalTokens
+            ?? MessageNormalizer.flattenRaw(activeMessages).compactMap(\.usage?.totalTokens).reduce(0, +)
     }
 
     var activeSessionCacheStats: (latestInput: Int, latestCached: Int, latestWrite: Int, totalInput: Int, totalCached: Int, totalWrite: Int) {
@@ -1661,7 +1662,7 @@ final class AppState {
                let existing = messagesByTopic[topicId] {
                 let localPending = existing.filter { $0.id.hasPrefix("local-") }
                 if !localPending.isEmpty {
-                    let tailUser = fetched.last(where: { $0.role == "user" })
+                    let tailUser = MessageNormalizer.flattenRaw(fetched).last(where: { $0.role == "user" })
                     for localMsg in localPending {
                         let alreadyPersisted = tailUser.map {
                             $0.content == localMsg.content
@@ -1755,15 +1756,20 @@ final class AppState {
     }
 
     func aiRenameTopic(topicId: String) async {
+        func firstUserPrompt(in raw: [ChatMessage]) -> String? {
+            let flat = MessageNormalizer.flattenRaw(raw)
+            return flat.first(where: { $0.role == "user" && !TopicNaming.isGreetingOrFiller($0.content) })?.content
+                ?? flat.first(where: { $0.role == "user" })?.content
+        }
         var userPrompt: String?
         if let msgs = messagesByTopic[topicId] {
-            userPrompt = msgs.first(where: { $0.role == "user" && !TopicNaming.isGreetingOrFiller($0.content) })?.content
-                ?? msgs.first(where: { $0.role == "user" })?.content
+            userPrompt = firstUserPrompt(in: msgs)
         }
         if userPrompt == nil {
             await loadMessages(forTopicId: topicId)
-            userPrompt = messagesByTopic[topicId]?.first(where: { $0.role == "user" && !TopicNaming.isGreetingOrFiller($0.content) })?.content
-                ?? messagesByTopic[topicId]?.first(where: { $0.role == "user" })?.content
+            if let msgs = messagesByTopic[topicId] {
+                userPrompt = firstUserPrompt(in: msgs)
+            }
         }
         guard let prompt = userPrompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("暂无可用于命名的用户消息", isError: true)

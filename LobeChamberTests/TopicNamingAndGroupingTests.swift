@@ -135,4 +135,55 @@ final class TopicNamingAndGroupingTests: XCTestCase {
         XCTAssertEqual(merged[0].agentId, "a1")
         XCTAssertEqual(merged[0].metadata?.runningOperation?.operationId, "op_9")
     }
+
+    func testGroupRecentByAgeUsesOnlyTwoBucketsAtSevenDayCutoff() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let sevenDays = TopicGrouping.sevenDaysInterval
+
+        let justNow = TopicItem(id: "t_now", title: "Today", updatedAt: now.addingTimeInterval(-60))
+        let yesterday = TopicItem(id: "t_yest", title: "Yesterday", updatedAt: now.addingTimeInterval(-86_400))
+        let exactCutoff = TopicItem(id: "t_edge_in", title: "Exact 7d", updatedAt: now.addingTimeInterval(-sevenDays))
+        let justOver7d = TopicItem(id: "t_edge_out", title: "7d + 1s", updatedAt: now.addingTimeInterval(-sevenDays - 1))
+        let thirtyDays = TopicItem(id: "t_30d", title: "30d ago", updatedAt: now.addingTimeInterval(-30 * 86_400))
+        let ancient = TopicItem(id: "t_old", title: "Older", updatedAt: now.addingTimeInterval(-120 * 86_400))
+        let noDate = TopicItem(id: "t_nil", title: "No Date")
+        let duplicate = TopicItem(id: "t_now", title: "Dup", updatedAt: now)
+
+        XCTAssertEqual(TopicAgeBucket.allCases, [.within7d, .older7d])
+        XCTAssertEqual(TopicAgeBucket.within7d.title, "近 7 天")
+        XCTAssertEqual(TopicAgeBucket.older7d.title, "7 天前")
+
+        XCTAssertEqual(TopicGrouping.ageBucket(for: exactCutoff, now: now), .within7d)
+        XCTAssertEqual(TopicGrouping.ageBucket(for: justOver7d, now: now), .older7d)
+        XCTAssertEqual(TopicGrouping.ageBucket(for: noDate, now: now), .older7d)
+
+        let sections = TopicGrouping.groupRecentByAge(
+            topics: [thirtyDays, exactCutoff, ancient, justNow, duplicate, justOver7d, yesterday, noDate],
+            now: now
+        )
+        XCTAssertEqual(sections.map(\.ageBucket), [.within7d, .older7d])
+        XCTAssertEqual(sections[0].items.map(\.id), ["t_now", "t_yest", "t_edge_in"])
+        XCTAssertEqual(sections[1].items.map(\.id), ["t_edge_out", "t_30d", "t_old", "t_nil"])
+
+        // When only older topics exist, only the older7d bucket is emitted
+        let olderOnly = TopicGrouping.groupRecentByAge(topics: [thirtyDays, ancient], now: now)
+        XCTAssertEqual(olderOnly.map(\.ageBucket), [.older7d])
+        XCTAssertEqual(olderOnly[0].items.map(\.id), ["t_30d", "t_old"])
+
+        // Live run startedAt promotes an older topic into within7d
+        let promoted = TopicGrouping.groupRecentByAge(
+            topics: [ancient],
+            liveRuns: [
+                "t_old": LiveRunState(
+                    runKey: "t_old",
+                    topicId: "t_old",
+                    agentId: "a1",
+                    status: .running,
+                    startedAt: now
+                ),
+            ],
+            now: now
+        )
+        XCTAssertEqual(promoted.map(\.ageBucket), [.within7d])
+    }
 }

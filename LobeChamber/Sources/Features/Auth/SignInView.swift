@@ -93,7 +93,7 @@ struct SignInView: View {
         VStack(spacing: 16) {
             BrandBadge(size: 62, cornerRadius: 18)
             VStack(spacing: 6) {
-                Text("LobeChamber")
+                Text("Lotus Studio")
                     .font(OCTypography.displayEmpty)
                     .tracking(-0.4)
                     .foregroundStyle(theme.textPrimary)

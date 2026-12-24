@@ -1,20 +1,197 @@
 import SwiftUI
 
+/// Elevated compact Local Devices dock card positioned cleanly above the `状态 | 项目` tabs
+/// and history list — matching Lotus Studio Web's elevated device hierarchy.
 struct DeviceStripView: View {
     @Bindable var appState: AppState
     @Environment(\.appTheme) private var theme
 
+    @State private var expandedOverride: Bool? = nil
+    @State private var isRefreshingDevices: Bool = false
+
+    private var onlineDevices: [DeviceItem] {
+        appState.devices.filter(\.online)
+    }
+
+    private var isExpanded: Bool {
+        expandedOverride ?? !onlineDevices.isEmpty
+    }
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+
+        VStack(spacing: 0) {
+            dockHeader
+
+            if isExpanded {
+                OCHairline(opacity: 0.75)
+                    .padding(.horizontal, 10)
+                expandedContent
+                    .padding(.top, 8)
+                    .padding(.bottom, 9)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .background(theme.bgElevated.opacity(theme.isDark ? 0.86 : 0.96), in: shape)
+        .overlay {
+            shape.strokeBorder(
+                theme.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.075),
+                lineWidth: OCMetrics.hairline
+            )
+        }
+        .shadow(
+            color: Color.black.opacity(theme.isDark ? 0.28 : 0.04),
+            radius: 6,
+            x: 0,
+            y: 2
+        )
+        .padding(.horizontal, 12)
+        .animation(OCMotion.layout, value: isExpanded)
+    }
+
+    private var dockHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(OCMotion.layout) {
+                    expandedOverride = !isExpanded
+                }
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(onlineDevices.isEmpty ? theme.textMuted : theme.accentPrimary)
+
+                    Text("本地设备")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+
+                    statusBadge
+
+                    Spacer(minLength: 4)
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                guard !isRefreshingDevices else { return }
+                isRefreshingDevices = true
+                appState.hapticSelectionNonce &+= 1
+                Task {
+                    await appState.refreshDevicesAndStatus()
+                    isRefreshingDevices = false
+                }
+            } label: {
+                Group {
+                    if isRefreshingDevices {
+                        ProgressView()
+                            .scaleEffect(0.6)
+                            .tint(theme.textMuted)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.textMuted)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("刷新本地设备")
+
+            Button {
+                appState.isDevicesSheetPresented = true
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+                    .frame(width: 26, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理或配对设备")
+
+            Button {
+                withAnimation(OCMotion.layout) {
+                    expandedOverride = !isExpanded
+                }
+                appState.hapticSelectionNonce &+= 1
+            } label: {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+                    .frame(width: 22, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "收起本地设备" : "展开本地设备")
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 6)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if !onlineDevices.isEmpty {
+            HStack(spacing: 4) {
+                OCStatusDot(color: theme.statusCompleted, size: 5.5)
+                Text("\(onlineDevices.count) 在线")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            }
+            .foregroundStyle(theme.statusCompleted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(theme.statusCompletedBg, in: Capsule())
+        } else {
+            HStack(spacing: 4) {
+                Image(systemName: "cloud")
+                    .font(.system(size: 9.5, weight: .medium))
+                Text(appState.devices.isEmpty ? "云端" : "0 在线")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            }
+            .foregroundStyle(theme.textMuted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(theme.bgTileInset, in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private var expandedContent: some View {
+        if appState.devices.isEmpty {
             HStack(spacing: 8) {
                 cloudPill
-                ForEach(appState.devices) { device in
-                    devicePill(device)
+                Button {
+                    appState.isDevicesSheetPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("连接本地设备")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(theme.accentPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(theme.accentSoftBg, in: Capsule())
                 }
-                addDevicePill
+                .buttonStyle(OCTactileButtonStyle(pressedScale: 0.96))
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 10)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    cloudPill
+                    ForEach(appState.devices) { device in
+                        devicePill(device)
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
         }
     }
 
@@ -24,33 +201,33 @@ struct DeviceStripView: View {
             appState.selectedDeviceId = nil
             appState.hapticSelectionNonce &+= 1
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "cloud")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                 Text("云端")
-                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
             }
             .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 34)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
             .background {
                 if isSelected {
                     Capsule()
-                        .fill(theme.bgElevated)
+                        .fill(theme.selectionFill)
                         .overlay {
                             Capsule()
-                                .strokeBorder(
-                                    Color.black.opacity(theme.isDark ? 0.52 : 0.10),
-                                    lineWidth: OCMetrics.hairline
-                                )
+                                .strokeBorder(theme.accentBorder, lineWidth: OCMetrics.hairline)
                         }
-                        .shadow(color: Color.black.opacity(theme.isDark ? 0.34 : 0.06), radius: 2, x: 0, y: 1)
                 } else {
-                    Capsule().fill(theme.bgTile)
+                    Capsule()
+                        .fill(theme.bgTile)
+                        .overlay {
+                            Capsule().strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+                        }
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.96))
     }
 
     private func devicePill(_ device: DeviceItem) -> some View {
@@ -60,58 +237,47 @@ struct DeviceStripView: View {
             guard device.online else { return }
             appState.openWorkspace(for: device.deviceId)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 OCStatusDot(
                     color: device.online ? (runningCount > 0 ? theme.statusRunning : theme.statusCompleted) : theme.textMuted,
-                    size: 6,
+                    size: 5.5,
                     isHollow: !device.online
                 )
                 Text(device.online ? device.displayName : "\(device.displayName) · 离线")
-                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                     .lineLimit(1)
-                    .frame(maxWidth: 160, alignment: .leading)
+                    .frame(maxWidth: 148, alignment: .leading)
                 if runningCount > 0 {
                     Text("\(runningCount)")
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(theme.statusRunning)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(theme.statusRunningBg, in: Capsule())
                 }
             }
             .foregroundStyle(isSelected ? theme.textPrimary : (device.online ? theme.textSecondary : theme.textMuted))
-            .padding(.horizontal, 11)
-            .frame(minHeight: 34)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
             .background {
                 if isSelected {
                     Capsule()
-                        .fill(theme.bgElevated)
+                        .fill(theme.selectionFill)
                         .overlay {
                             Capsule()
-                                .strokeBorder(
-                                    Color.black.opacity(theme.isDark ? 0.52 : 0.10),
-                                    lineWidth: OCMetrics.hairline
-                                )
+                                .strokeBorder(theme.accentBorder, lineWidth: OCMetrics.hairline)
                         }
-                        .shadow(color: Color.black.opacity(theme.isDark ? 0.34 : 0.06), radius: 2, x: 0, y: 1)
                 } else {
-                    Capsule().fill(theme.bgTile)
+                    Capsule()
+                        .fill(theme.bgTile)
+                        .overlay {
+                            Capsule().strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+                        }
                 }
             }
             .opacity(device.online ? 1.0 : 0.48)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OCTactileButtonStyle(pressedScale: 0.96))
         .disabled(!device.online)
-    }
-
-    private var addDevicePill: some View {
-        Button {
-            appState.isDevicesSheetPresented = true
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(theme.textMuted)
-                .frame(width: 34, height: 34)
-                .background(theme.bgTile, in: Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("管理设备")
     }
 }

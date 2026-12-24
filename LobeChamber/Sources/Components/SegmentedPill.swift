@@ -10,6 +10,7 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
     @Binding var selection: Option
     var horizontalPadding: CGFloat = OCSpacing.md
     var font: Font = OCTypography.uiCaption
+    var fullWidth: Bool = false
     let label: (Option) -> String
 
     init(
@@ -17,12 +18,14 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
         selection: Binding<Option>,
         horizontalPadding: CGFloat = OCSpacing.md,
         font: Font = OCTypography.uiCaption,
+        fullWidth: Bool = false,
         label: @escaping (Option) -> String
     ) {
         self.options = options
         self._selection = selection
         self.horizontalPadding = horizontalPadding
         self.font = font
+        self.fullWidth = fullWidth
         self.label = label
     }
 
@@ -34,7 +37,12 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
         }
         .padding(3)
         .background(theme.bgTileInset, in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
+        .overlay {
+            Capsule()
+                .strokeBorder(theme.divider, lineWidth: OCMetrics.hairline)
+        }
+        .frame(maxWidth: fullWidth ? .infinity : nil)
+        .fixedSize(horizontal: !fullWidth, vertical: false)
     }
 
     private func segmentButton(for option: Option) -> some View {
@@ -51,7 +59,7 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
                 .foregroundStyle(isSelected ? theme.textPrimary : theme.textMuted)
                 .lineLimit(1)
                 .padding(.horizontal, horizontalPadding)
-                .frame(minHeight: 30)
+                .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 30)
                 .background {
                     if isSelected {
                         Capsule()
@@ -59,12 +67,12 @@ struct SegmentedPill<Option: Hashable & Identifiable>: View {
                             .overlay {
                                 Capsule()
                                     .strokeBorder(
-                                        Color.black.opacity(theme.isDark ? 0.45 : 0.08),
+                                        theme.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.08),
                                         lineWidth: OCMetrics.hairline
                                     )
                             }
                             .shadow(
-                                color: Color.black.opacity(theme.isDark ? 0.30 : 0.06),
+                                color: Color.black.opacity(theme.isDark ? 0.34 : 0.06),
                                 radius: 2,
                                 x: 0,
                                 y: 1

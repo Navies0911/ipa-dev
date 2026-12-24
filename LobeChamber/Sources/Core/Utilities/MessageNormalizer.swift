@@ -31,31 +31,281 @@ enum MessageNormalizer {
         "html", "htm", "json", "yaml", "yml", "xml", "txt", "md", "mp3", "mp4",
     ]
 
+    // MARK: - Recursive Tree Helpers (compressedGroup + assistantGroup aware)
+
+    /// Recursively flattens `compressedGroup` (`compressedMessages`) and `assistantGroup` (`children`)
+    /// while skipping `system` rows and thread-scoped rows (`threadId != nil`).
+    static func flattenRaw(_ raw: [ChatMessage]) -> [ChatMessage] {
+        flattenWithAliases(raw).flat
+    }
+
+    static func findMessage(id: String, in messages: [ChatMessage]) -> ChatMessage? {
+        for message in messages {
+            if message.id == id { return message }
+            if !message.compressedMessages.isEmpty,
+               let hit = findMessage(id: id, in: message.compressedMessages) {
+                return hit
+            }
+            if !message.children.isEmpty,
+               let hit = findMessage(id: id, in: message.children) {
+                return hit
+            }
+            if !message.pinnedMessages.isEmpty,
+               let hit = findMessage(id: id, in: message.pinnedMessages) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    static func updatingMessage(
+        id: String,
+        in messages: [ChatMessage],
+        transform: (inout ChatMessage) -> Void
+    ) -> [ChatMessage] {
+        messages.map { original in
+            var copy = original
+            if copy.id == id {
+                transform(&copy)
+            }
+            if !copy.compressedMessages.isEmpty {
+                copy.compressedMessages = updatingMessage(id: id, in: copy.compressedMessages, transform: transform)
+            }
+            if !copy.children.isEmpty {
+                copy.children = updatingMessage(id: id, in: copy.children, transform: transform)
+            }
+            if !copy.pinnedMessages.isEmpty {
+                copy.pinnedMessages = updatingMessage(id: id, in: copy.pinnedMessages, transform: transform)
+            }
+            return copy
+        }
+    }
+
+    static func removingMessages(ids: Set<String>, in messages: [ChatMessage]) -> [ChatMessage] {
+        guard !ids.isEmpty else { return messages }
+        var out: [ChatMessage] = []
+        out.reserveCapacity(messages.count)
+        for original in messages {
+            if ids.contains(original.id) { continue }
+            var copy = original
+            if !copy.compressedMessages.isEmpty {
+                copy.compressedMessages = removingMessages(ids: ids, in: copy.compressedMessages)
+            }
+            if !copy.children.isEmpty {
+                copy.children = removingMessages(ids: ids, in: copy.children)
+            }
+            if !copy.pinnedMessages.isEmpty {
+                copy.pinnedMessages = removingMessages(ids: ids, in: copy.pinnedMessages)
+            }
+            out.append(copy)
+        }
+        return out
+    }
+
+    private static func hasNonEmptyThreadId(_ message: ChatMessage) -> Bool {
+        guard let tid = message.threadId?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !tid.isEmpty
+    }
+
+    private static func messageRichnessScore(_ message: ChatMessage) -> Int {
+        var score = 0
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !isLoadingPlaceholder(trimmed) { score += 4 }
+        else if !trimmed.isEmpty { score += 1 }
+        if !message.tools.isEmpty { score += 3 }
+        if message.tools.contains(where: { $0.resultContent != nil || $0.resultError != nil }) { score += 2 }
+        if message.reasoning?.content?.isEmpty == false { score += 2 }
+        if !message.imageList.isEmpty || !message.fileList.isEmpty { score += 2 }
+        if message.usage != nil { score += 1 }
+        if message.parentId?.isEmpty == false { score += 1 }
+        if message.activeBranchIndex != nil { score += 1 }
+        return score
+    }
+
+    private static func mergeDuplicateMessage(existing: ChatMessage, incoming: ChatMessage) -> ChatMessage {
+        let preferIncoming = messageRichnessScore(incoming) > messageRichnessScore(existing)
+        var primary = preferIncoming ? incoming : existing
+        let secondary = preferIncoming ? existing : incoming
+
+        if primary.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !secondary.content.isEmpty {
+            primary.content = secondary.content
+        }
+        if primary.parentId?.isEmpty != false, let pid = secondary.parentId, !pid.isEmpty {
+            primary.parentId = pid
+        }
+        if primary.createdAt == nil { primary.createdAt = secondary.createdAt }
+        if primary.updatedAt == nil { primary.updatedAt = secondary.updatedAt }
+        if primary.model?.isEmpty != false { primary.model = secondary.model }
+        if primary.provider?.isEmpty != false { primary.provider = secondary.provider }
+        if primary.reasoning?.content?.isEmpty != false { primary.reasoning = secondary.reasoning }
+        if primary.tools.isEmpty && !secondary.tools.isEmpty { primary.tools = secondary.tools }
+        if primary.citations.isEmpty && !secondary.citations.isEmpty { primary.citations = secondary.citations }
+        if primary.imageList.isEmpty && !secondary.imageList.isEmpty { primary.imageList = secondary.imageList }
+        if primary.fileList.isEmpty && !secondary.fileList.isEmpty { primary.fileList = secondary.fileList }
+        if primary.usage == nil { primary.usage = secondary.usage }
+        if primary.errorMessage?.isEmpty != false { primary.errorMessage = secondary.errorMessage }
+        if primary.activeBranchIndex == nil { primary.activeBranchIndex = secondary.activeBranchIndex }
+        return primary
+    }
+
+    private static func flattenWithAliases(_ raw: [ChatMessage]) -> (flat: [ChatMessage], idAlias: [String: String]) {
+        var flat: [ChatMessage] = []
+        flat.reserveCapacity(raw.count)
+        var indexById: [String: Int] = [:]
+        var idAlias: [String: String] = [:]
+
+        func appendDedup(_ msg: ChatMessage) {
+            if let existingIdx = indexById[msg.id] {
+                flat[existingIdx] = mergeDuplicateMessage(existing: flat[existingIdx], incoming: msg)
+            } else {
+                indexById[msg.id] = flat.count
+                flat.append(msg)
+            }
+        }
+
+        func expand(_ list: [ChatMessage]) -> String? {
+            var lastEmittedId: String?
+            for message in list {
+                if hasNonEmptyThreadId(message) { continue }
+                if message.role == "system" { continue }
+
+                if message.role == "compressedGroup" {
+                    let source = !message.compressedMessages.isEmpty
+                        ? message.compressedMessages
+                        : message.pinnedMessages
+                    if !source.isEmpty {
+                        if let tailId = expand(source) {
+                            lastEmittedId = tailId
+                            if message.id != tailId {
+                                idAlias[message.id] = tailId
+                            }
+                            if let declaredLast = message.lastMessageId, !declaredLast.isEmpty, declaredLast != tailId {
+                                idAlias[declaredLast] = tailId
+                            }
+                        }
+                    } else if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        var summaryCopy = message
+                        summaryCopy.role = "assistant"
+                        appendDedup(summaryCopy)
+                        lastEmittedId = summaryCopy.id
+                        if let declaredLast = message.lastMessageId, !declaredLast.isEmpty, declaredLast != summaryCopy.id {
+                            idAlias[declaredLast] = summaryCopy.id
+                        }
+                    }
+                    continue
+                }
+
+                if message.role == "assistantGroup" {
+                    if !message.children.isEmpty {
+                        var firstChildId: String?
+                        var previousChildId: String?
+                        for (ci, child) in message.children.enumerated() {
+                            if hasNonEmptyThreadId(child) { continue }
+                            if child.role == "compressedGroup" || child.role == "assistantGroup" {
+                                if let nestedTail = expand([child]) {
+                                    if firstChildId == nil { firstChildId = nestedTail }
+                                    previousChildId = nestedTail
+                                    lastEmittedId = nestedTail
+                                }
+                                continue
+                            }
+
+                            var copy = child
+                            let trimmedRole = child.role.trimmingCharacters(in: .whitespacesAndNewlines)
+                            copy.role = trimmedRole.isEmpty ? "assistant" : trimmedRole
+                            if copy.createdAt == nil { copy.createdAt = message.createdAt }
+                            if copy.updatedAt == nil { copy.updatedAt = message.updatedAt }
+                            if copy.model?.isEmpty != false { copy.model = message.model }
+                            if copy.provider?.isEmpty != false { copy.provider = message.provider }
+                            if copy.topicId?.isEmpty != false { copy.topicId = message.topicId }
+                            if copy.agentId?.isEmpty != false { copy.agentId = message.agentId }
+                            if copy.activeBranchIndex == nil { copy.activeBranchIndex = message.activeBranchIndex }
+
+                            let childHasValidOwnParent = (child.parentId?.isEmpty == false) && child.parentId != message.id
+                            if ci == 0 {
+                                if !childHasValidOwnParent {
+                                    copy.parentId = message.parentId
+                                }
+                            } else if !childHasValidOwnParent {
+                                copy.parentId = previousChildId ?? message.children[ci - 1].id
+                            }
+
+                            for tc in copy.tools {
+                                if let rmid = tc.resultMsgId, !rmid.isEmpty, rmid != copy.id {
+                                    idAlias[rmid] = copy.id
+                                }
+                            }
+
+                            appendDedup(copy)
+                            if firstChildId == nil { firstChildId = copy.id }
+                            previousChildId = copy.id
+                            lastEmittedId = copy.id
+                        }
+                        if let groupTail = previousChildId, message.id != firstChildId, message.id != groupTail {
+                            idAlias[message.id] = groupTail
+                        }
+                    } else {
+                        var copy = message
+                        copy.role = "assistant"
+                        for tc in copy.tools {
+                            if let rmid = tc.resultMsgId, !rmid.isEmpty, rmid != copy.id {
+                                idAlias[rmid] = copy.id
+                            }
+                        }
+                        appendDedup(copy)
+                        lastEmittedId = copy.id
+                    }
+                    continue
+                }
+
+                for tc in message.tools {
+                    if let rmid = tc.resultMsgId, !rmid.isEmpty, rmid != message.id {
+                        idAlias[rmid] = message.id
+                    }
+                }
+                appendDedup(message)
+                lastEmittedId = message.id
+            }
+            return lastEmittedId
+        }
+
+        _ = expand(raw)
+        return (flat, idAlias)
+    }
+
+    private static func resolveToolExecution(
+        _ tc: MessageToolCall,
+        toolResultByCallId: [String: ChatMessage]
+    ) -> ToolExecution {
+        let resMsg = toolResultByCallId[tc.id]
+        let resolvedResult: String? = {
+            if let resMsg {
+                if !resMsg.content.isEmpty { return resMsg.content }
+                if let err = resMsg.errorMessage, !err.isEmpty { return err }
+                return resMsg.content
+            }
+            if let embedded = tc.resultContent, !embedded.isEmpty { return embedded }
+            if let embeddedErr = tc.resultError, !embeddedErr.isEmpty { return embeddedErr }
+            return tc.resultContent
+        }()
+        let hasError = (resMsg?.errorMessage?.isEmpty == false) || (tc.resultError?.isEmpty == false)
+        return ToolExecution(
+            id: tc.id,
+            identifier: tc.identifier.isEmpty ? "tool" : tc.identifier,
+            apiName: tc.apiName.isEmpty ? "call" : tc.apiName,
+            arguments: tc.arguments,
+            status: hasError ? .error : .done,
+            result: resolvedResult
+        )
+    }
+
     static func normalize(
         _ raw: [ChatMessage],
         rootBranchIndex: Int? = nil,
         allowPendingBranch: Bool = false
     ) -> [NormalizedTurn] {
-        // 1. Flatten assistantGroup wrappers while preserving parentId & branch index
-        var flat: [ChatMessage] = []
-        flat.reserveCapacity(raw.count)
-        for message in raw {
-            if message.role == "assistantGroup", !message.children.isEmpty {
-                for (ci, child) in message.children.enumerated() {
-                    var copy = child
-                    if ci == 0 {
-                        copy.parentId = child.parentId ?? message.parentId
-                    } else {
-                        copy.parentId = child.parentId ?? message.children[ci - 1].id
-                    }
-                    copy.activeBranchIndex = child.activeBranchIndex ?? message.activeBranchIndex
-                    flat.append(copy)
-                }
-            } else if message.role != "system" {
-                flat.append(message)
-            }
-        }
-
+        // 1. Recursively unpack compressedGroup + assistantGroup wrappers while tracking ID aliases
+        let (flat, idAlias) = flattenWithAliases(raw)
         if flat.isEmpty { return [] }
 
         let hasAnyParentLink = flat.contains { ($0.parentId?.isEmpty == false) }
@@ -77,9 +327,26 @@ enum MessageNormalizer {
             }
         }
 
+        func resolvedParentId(for message: ChatMessage) -> String? {
+            guard let rawPid = message.parentId, !rawPid.isEmpty else { return nil }
+            if byId[rawPid] != nil && rawPid != message.id {
+                return rawPid
+            }
+            var cur = rawPid
+            var hops = 0
+            while hops < 10, let mapped = idAlias[cur], mapped != cur {
+                if byId[mapped] != nil && mapped != message.id {
+                    return mapped
+                }
+                cur = mapped
+                hops += 1
+            }
+            return nil
+        }
+
         var roots: [ChatMessage] = []
         for message in flat {
-            if let parentId = message.parentId, !parentId.isEmpty, byId[parentId] != nil {
+            if let parentId = resolvedParentId(for: message) {
                 childrenByParent[parentId, default: []].append(message)
             } else if message.role != "tool" {
                 roots.append(message)
@@ -92,6 +359,117 @@ enum MessageNormalizer {
                 let tb = b.createdAt?.timeIntervalSince1970 ?? 0
                 if ta != tb { return ta < tb }
                 return (orderIdx[a.id] ?? 0) < (orderIdx[b.id] ?? 0)
+            }
+        }
+
+        func mergeAssistantStep(
+            _ msg: ChatMessage,
+            into turn: inout NormalizedTurn,
+            isFirst: Bool,
+            visited: inout Set<String>
+        ) {
+            visited.insert(msg.id)
+            if !isFirst {
+                if !turn.sourceMessageIds.contains(msg.id) {
+                    turn.sourceMessageIds.append(msg.id)
+                }
+                if let rContent = msg.reasoning?.content, !rContent.isEmpty {
+                    if let existing = turn.reasoning, !existing.isEmpty {
+                        turn.reasoning = "\(existing)\n\n\(rContent)"
+                    } else {
+                        turn.reasoning = rContent
+                    }
+                    if let dur = msg.reasoning?.duration {
+                        turn.reasoningDuration = (turn.reasoningDuration ?? 0) + dur
+                    }
+                }
+                if !msg.content.isEmpty && !isLoadingPlaceholder(msg.content) {
+                    if isLoadingPlaceholder(turn.content) {
+                        turn.content = msg.content
+                    } else if turn.content.isEmpty {
+                        turn.content = msg.content
+                    } else {
+                        turn.content = "\(turn.content)\n\n\(msg.content)"
+                    }
+                }
+                if let model = msg.model, !model.isEmpty { turn.model = model }
+                if let provider = msg.provider, !provider.isEmpty { turn.provider = provider }
+                if let usage = msg.usage {
+                    turn.lastStepUsage = usage
+                    turn.usage = mergeUsage(turn.usage, usage)
+                }
+                if let err = msg.errorMessage, !err.isEmpty { turn.errorMessage = err }
+                if !msg.citations.isEmpty {
+                    turn.citations = deduplicateCitations(turn.citations + msg.citations)
+                }
+                if !msg.imageList.isEmpty { turn.images.append(contentsOf: msg.imageList) }
+                if !msg.fileList.isEmpty { turn.files.append(contentsOf: msg.fileList) }
+            }
+
+            for tc in msg.tools {
+                let resolved = resolveToolExecution(tc, toolResultByCallId: toolResultByCallId)
+                if let existingIdx = turn.tools.firstIndex(where: { $0.id == tc.id }) {
+                    if (turn.tools[existingIdx].result?.isEmpty ?? true), let nextRes = resolved.result, !nextRes.isEmpty {
+                        turn.tools[existingIdx].result = nextRes
+                    }
+                    if resolved.status == .error {
+                        turn.tools[existingIdx].status = .error
+                    }
+                } else {
+                    turn.tools.append(resolved)
+                }
+            }
+        }
+
+        func extendAssistantChain(
+            turn: inout NormalizedTurn,
+            tailMsg: inout ChatMessage,
+            visited: inout Set<String>
+        ) {
+            for _ in 0..<120 {
+                let directKids = sortSiblings(childrenByParent[tailMsg.id] ?? [])
+                let toolKids = directKids.filter { $0.role == "tool" && !visited.contains($0.id) }
+
+                var nextAssistantStep: ChatMessage?
+                for tk in toolKids {
+                    visited.insert(tk.id)
+                    if !turn.sourceMessageIds.contains(tk.id) {
+                        turn.sourceMessageIds.append(tk.id)
+                    }
+                    if let callId = tk.toolCallId, !callId.isEmpty {
+                        let status: ToolExecutionStatus = tk.errorMessage != nil ? .error : .done
+                        if let existingIdx = turn.tools.firstIndex(where: { $0.id == callId }) {
+                            turn.tools[existingIdx].result = tk.content
+                            turn.tools[existingIdx].status = status
+                        } else {
+                            turn.tools.append(
+                                ToolExecution(
+                                    id: callId,
+                                    identifier: tk.pluginIdentifier ?? "tool",
+                                    apiName: tk.pluginApiName ?? "call",
+                                    arguments: tk.pluginArguments,
+                                    status: status,
+                                    result: tk.content
+                                )
+                            )
+                        }
+                    }
+                    let afterTool = sortSiblings(childrenByParent[tk.id] ?? [])
+                        .filter { $0.role == "assistant" && !visited.contains($0.id) }
+                    if let last = afterTool.last {
+                        nextAssistantStep = last
+                    }
+                }
+
+                if nextAssistantStep == nil {
+                    let directAssistant = directKids
+                        .filter { $0.role == "assistant" && !visited.contains($0.id) }
+                    nextAssistantStep = directAssistant.last
+                }
+
+                guard let nextStep = nextAssistantStep else { break }
+                mergeAssistantStep(nextStep, into: &turn, isFirst: false, visited: &visited)
+                tailMsg = nextStep
             }
         }
 
@@ -125,198 +503,155 @@ enum MessageNormalizer {
                 parentId: firstMsg.parentId
             )
 
-            func mergeAssistantStep(_ msg: ChatMessage, isFirst: Bool) {
-                visited.insert(msg.id)
-                if !isFirst {
-                    turn.sourceMessageIds.append(msg.id)
-                    if let rContent = msg.reasoning?.content, !rContent.isEmpty {
-                        if let existing = turn.reasoning, !existing.isEmpty {
-                            turn.reasoning = "\(existing)\n\n\(rContent)"
-                        } else {
-                            turn.reasoning = rContent
-                        }
-                        if let dur = msg.reasoning?.duration {
-                            turn.reasoningDuration = (turn.reasoningDuration ?? 0) + dur
-                        }
-                    }
-                    if !msg.content.isEmpty && !isLoadingPlaceholder(msg.content) {
-                        if isLoadingPlaceholder(turn.content) {
-                            turn.content = msg.content
-                        } else if turn.content.isEmpty {
-                            turn.content = msg.content
-                        } else {
-                            turn.content = "\(turn.content)\n\n\(msg.content)"
-                        }
-                    }
-                    if let model = msg.model, !model.isEmpty { turn.model = model }
-                    if let provider = msg.provider, !provider.isEmpty { turn.provider = provider }
-                    if let usage = msg.usage {
-                        turn.lastStepUsage = usage
-                        turn.usage = mergeUsage(turn.usage, usage)
-                    }
-                    if let err = msg.errorMessage, !err.isEmpty { turn.errorMessage = err }
-                    if !msg.citations.isEmpty {
-                        turn.citations = deduplicateCitations(turn.citations + msg.citations)
-                    }
-                    if !msg.imageList.isEmpty { turn.images.append(contentsOf: msg.imageList) }
-                    if !msg.fileList.isEmpty { turn.files.append(contentsOf: msg.fileList) }
-                }
-
-                for tc in msg.tools {
-                    if !turn.tools.contains(where: { $0.id == tc.id }) {
-                        let resMsg = toolResultByCallId[tc.id]
-                        let status: ToolExecutionStatus = resMsg?.errorMessage != nil ? .error : .done
-                        turn.tools.append(
-                            ToolExecution(
-                                id: tc.id,
-                                identifier: tc.identifier.isEmpty ? "tool" : tc.identifier,
-                                apiName: tc.apiName.isEmpty ? "call" : tc.apiName,
-                                arguments: tc.arguments,
-                                status: status,
-                                result: resMsg?.content
-                            )
-                        )
-                    }
-                }
-            }
-
-            mergeAssistantStep(firstMsg, isFirst: true)
+            mergeAssistantStep(firstMsg, into: &turn, isFirst: true, visited: &visited)
             var tailMsg = firstMsg
-
-            for _ in 0..<120 {
-                let directKids = sortSiblings(childrenByParent[tailMsg.id] ?? [])
-                let toolKids = directKids.filter { $0.role == "tool" && !visited.contains($0.id) }
-
-                var nextAssistantStep: ChatMessage?
-                for tk in toolKids {
-                    visited.insert(tk.id)
-                    turn.sourceMessageIds.append(tk.id)
-                    if let callId = tk.toolCallId, !callId.isEmpty {
-                        let status: ToolExecutionStatus = tk.errorMessage != nil ? .error : .done
-                        if let existingIdx = turn.tools.firstIndex(where: { $0.id == callId }) {
-                            turn.tools[existingIdx].result = tk.content
-                            turn.tools[existingIdx].status = status
-                        } else {
-                            turn.tools.append(
-                                ToolExecution(
-                                    id: callId,
-                                    identifier: tk.pluginIdentifier ?? "tool",
-                                    apiName: tk.pluginApiName ?? "call",
-                                    arguments: tk.pluginArguments,
-                                    status: status,
-                                    result: tk.content
-                                )
-                            )
-                        }
-                    }
-                    let afterTool = sortSiblings(childrenByParent[tk.id] ?? [])
-                        .filter { $0.role == "assistant" && !visited.contains($0.id) }
-                    if let last = afterTool.last {
-                        nextAssistantStep = last
-                    }
-                }
-
-                if nextAssistantStep == nil {
-                    let directAssistant = directKids
-                        .filter { $0.role == "assistant" && !visited.contains($0.id) }
-                    nextAssistantStep = directAssistant.last
-                }
-
-                guard let nextStep = nextAssistantStep else { break }
-                mergeAssistantStep(nextStep, isFirst: false)
-                tailMsg = nextStep
-            }
-
+            extendAssistantChain(turn: &turn, tailMsg: &tailMsg, visited: &visited)
             return (turn, tailMsg)
         }
 
-        // 3. Walk the active branch path
-        let sortedRoots = sortSiblings(roots)
-        if sortedRoots.isEmpty { return [] }
+        func walkSubtree(
+            startingAt startMsg: ChatMessage,
+            initialBranchHolderId: String?,
+            initialBranchIndex: Int,
+            initialBranchCount: Int,
+            mergeIntoPreviousAssistant: Bool,
+            turns: inout [NormalizedTurn],
+            visited: inout Set<String>
+        ) -> Bool {
+            var currentMsg: ChatMessage? = startMsg
+            var currentBranchHolderId = initialBranchHolderId
+            var currentBranchIndex = initialBranchIndex
+            var currentBranchCount = initialBranchCount
+            var canMergeFirstStep = mergeIntoPreviousAssistant
 
-        let rawRootIdx = rootBranchIndex ?? (sortedRoots.count - 1)
-        let clampedRootIdx = max(0, min(sortedRoots.count - 1, rawRootIdx))
-        var currentMsg: ChatMessage? = sortedRoots[clampedRootIdx]
-        var currentBranchHolderId: String? = nil
-        var currentBranchIndex = sortedRoots.count > 1 ? clampedRootIdx : 0
-        var currentBranchCount = sortedRoots.count
+            for _ in 0..<500 {
+                guard let msg = currentMsg, !visited.contains(msg.id) else { break }
+
+                var branchHolder = msg
+                var lookupIds: [String] = [msg.id]
+
+                if msg.role == "user" {
+                    visited.insert(msg.id)
+                    turns.append(
+                        NormalizedTurn(
+                            id: msg.id,
+                            role: "user",
+                            content: msg.content,
+                            images: msg.imageList,
+                            files: msg.fileList,
+                            createdAt: msg.createdAt,
+                            sourceMessageIds: [msg.id],
+                            branchHolderId: currentBranchHolderId,
+                            branchIndex: currentBranchIndex,
+                            branchCount: currentBranchCount,
+                            parentId: msg.parentId
+                        )
+                    )
+                } else if msg.role == "assistant" {
+                    if canMergeFirstStep, !turns.isEmpty, turns[turns.count - 1].role == "assistant" {
+                        let prevSourceCount = turns[turns.count - 1].sourceMessageIds.count
+                        mergeAssistantStep(msg, into: &turns[turns.count - 1], isFirst: false, visited: &visited)
+                        var tailMsg = msg
+                        extendAssistantChain(turn: &turns[turns.count - 1], tailMsg: &tailMsg, visited: &visited)
+                        branchHolder = tailMsg
+                        lookupIds = Array(turns[turns.count - 1].sourceMessageIds.dropFirst(prevSourceCount))
+                        if !lookupIds.contains(tailMsg.id) { lookupIds.append(tailMsg.id) }
+                    } else {
+                        let (turn, tailMsg) = buildAssistantTurn(
+                            firstMsg: msg,
+                            visited: &visited,
+                            branchHolderId: currentBranchHolderId,
+                            branchIndex: currentBranchIndex,
+                            branchCount: currentBranchCount
+                        )
+                        turns.append(turn)
+                        branchHolder = tailMsg
+                        lookupIds = turn.sourceMessageIds
+                    }
+                } else {
+                    visited.insert(msg.id)
+                }
+                canMergeFirstStep = false
+
+                var candidateChildren: [ChatMessage] = []
+                for sid in lookupIds {
+                    candidateChildren.append(contentsOf: childrenByParent[sid] ?? [])
+                }
+                let sortedCandidates = sortSiblings(candidateChildren)
+                    .filter { $0.role != "tool" && !visited.contains($0.id) }
+
+                var seenChildIds = Set<String>()
+                let children = sortedCandidates.filter { seenChildIds.insert($0.id).inserted }
+                if children.isEmpty { break }
+
+                let rawMetaIdx = branchHolder.activeBranchIndex ?? msg.activeBranchIndex
+                if allowPendingBranch, let rawMetaIdx, rawMetaIdx >= children.count {
+                    return true
+                }
+                let activeIdx: Int
+                if let rawMetaIdx {
+                    activeIdx = max(0, min(children.count - 1, rawMetaIdx))
+                } else {
+                    activeIdx = children.count - 1
+                }
+
+                let nextMsg = children[activeIdx]
+                let resolvedHolderId: String?
+                if children.count > 1 {
+                    if let nextParent = resolvedParentId(for: nextMsg),
+                       nextParent == msg.id || nextParent == branchHolder.id || lookupIds.contains(nextParent) {
+                        resolvedHolderId = nextParent
+                    } else {
+                        resolvedHolderId = branchHolder.id
+                    }
+                } else {
+                    resolvedHolderId = nil
+                }
+
+                currentMsg = nextMsg
+                currentBranchHolderId = resolvedHolderId
+                currentBranchIndex = children.count > 1 ? activeIdx : 0
+                currentBranchCount = children.count
+            }
+            return false
+        }
+
+        // 3. Partition roots into genuine root user branches vs orphan continuations
+        //    (e.g., mid-turn `parent_id = NULL` assistant continuations or messages whose parent was omitted).
+        let trueUserRoots = sortSiblings(roots.filter { $0.role == "user" && ($0.parentId?.isEmpty ?? true) })
+        let orphanRoots = sortSiblings(roots.filter { !($0.role == "user" && ($0.parentId?.isEmpty ?? true)) })
 
         var turns: [NormalizedTurn] = []
         var visited = Set<String>()
+        var stoppedForPendingBranch = false
 
-        for _ in 0..<500 {
-            guard let msg = currentMsg, !visited.contains(msg.id) else { break }
+        if !trueUserRoots.isEmpty {
+            let rawRootIdx = rootBranchIndex ?? (trueUserRoots.count - 1)
+            let clampedRootIdx = max(0, min(trueUserRoots.count - 1, rawRootIdx))
+            stoppedForPendingBranch = walkSubtree(
+                startingAt: trueUserRoots[clampedRootIdx],
+                initialBranchHolderId: nil,
+                initialBranchIndex: trueUserRoots.count > 1 ? clampedRootIdx : 0,
+                initialBranchCount: trueUserRoots.count,
+                mergeIntoPreviousAssistant: false,
+                turns: &turns,
+                visited: &visited
+            )
+        }
 
-            var branchHolder = msg
-            if msg.role == "user" {
-                visited.insert(msg.id)
-                turns.append(
-                    NormalizedTurn(
-                        id: msg.id,
-                        role: "user",
-                        content: msg.content,
-                        images: msg.imageList,
-                        files: msg.fileList,
-                        createdAt: msg.createdAt,
-                        sourceMessageIds: [msg.id],
-                        branchHolderId: currentBranchHolderId,
-                        branchIndex: currentBranchIndex,
-                        branchCount: currentBranchCount,
-                        parentId: msg.parentId
-                    )
+        if !stoppedForPendingBranch {
+            for orphan in orphanRoots where !visited.contains(orphan.id) {
+                let hitPending = walkSubtree(
+                    startingAt: orphan,
+                    initialBranchHolderId: nil,
+                    initialBranchIndex: 0,
+                    initialBranchCount: 1,
+                    mergeIntoPreviousAssistant: true,
+                    turns: &turns,
+                    visited: &visited
                 )
-            } else if msg.role == "assistant" {
-                let (turn, tailMsg) = buildAssistantTurn(
-                    firstMsg: msg,
-                    visited: &visited,
-                    branchHolderId: currentBranchHolderId,
-                    branchIndex: currentBranchIndex,
-                    branchCount: currentBranchCount
-                )
-                turns.append(turn)
-                branchHolder = tailMsg
-            } else {
-                visited.insert(msg.id)
+                if hitPending { break }
             }
-
-            var candidateChildren = childrenByParent[branchHolder.id] ?? []
-            if branchHolder.id != msg.id {
-                candidateChildren.append(contentsOf: childrenByParent[msg.id] ?? [])
-            }
-            let sortedCandidates = sortSiblings(candidateChildren)
-                .filter { $0.role != "tool" && !visited.contains($0.id) }
-
-            var seenChildIds = Set<String>()
-            let children = sortedCandidates.filter { seenChildIds.insert($0.id).inserted }
-            if children.isEmpty { break }
-
-            let rawMetaIdx = branchHolder.activeBranchIndex ?? msg.activeBranchIndex
-            if allowPendingBranch, let rawMetaIdx, rawMetaIdx >= children.count {
-                break
-            }
-            let activeIdx: Int
-            if let rawMetaIdx {
-                activeIdx = max(0, min(children.count - 1, rawMetaIdx))
-            } else {
-                activeIdx = children.count - 1
-            }
-
-            let nextMsg = children[activeIdx]
-            let resolvedHolderId: String?
-            if children.count > 1 {
-                if let nextParent = nextMsg.parentId, nextParent == msg.id || nextParent == branchHolder.id {
-                    resolvedHolderId = nextParent
-                } else {
-                    resolvedHolderId = branchHolder.id
-                }
-            } else {
-                resolvedHolderId = nil
-            }
-
-            currentMsg = nextMsg
-            currentBranchHolderId = resolvedHolderId
-            currentBranchIndex = children.count > 1 ? activeIdx : 0
-            currentBranchCount = children.count
         }
 
         return attachInlineExports(to: turns)
@@ -462,15 +797,7 @@ enum MessageNormalizer {
 
             if msg.role == "assistant" {
                 let calls = msg.tools.map { tc -> ToolExecution in
-                    let resMsg = toolResultByCallId[tc.id]
-                    return ToolExecution(
-                        id: tc.id,
-                        identifier: tc.identifier.isEmpty ? "tool" : tc.identifier,
-                        apiName: tc.apiName.isEmpty ? "call" : tc.apiName,
-                        arguments: tc.arguments,
-                        status: resMsg?.errorMessage != nil ? .error : .done,
-                        result: resMsg?.content
-                    )
+                    resolveToolExecution(tc, toolResultByCallId: toolResultByCallId)
                 }
 
                 if let idx = currentAssistantIdx {

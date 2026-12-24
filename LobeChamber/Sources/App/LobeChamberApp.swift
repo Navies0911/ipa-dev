@@ -104,7 +104,7 @@ private struct RootContentView: View {
                 BrandBadge(size: 62, cornerRadius: 18)
                 ProgressView()
                     .tint(theme.accentPrimary)
-                Text("正在连接 LobeHub…")
+                Text("正在连接 Lotus Studio…")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(theme.textMuted)
             }

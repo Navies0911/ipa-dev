@@ -40,7 +40,7 @@ struct AppSettings: Codable, Hashable, Sendable {
     var reasoningEffortByModel: [String: String]
 
     init(
-        themePreset: ThemePreset = .porcelain,
+        themePreset: ThemePreset = .studio,
         appearanceMode: AppearanceMode = .system,
         codeFontScale: CodeFontScale = .standard,
         hapticsEnabled: Bool = true,
@@ -87,7 +87,7 @@ struct AppSettings: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.themePreset = (try? container.decodeIfPresent(ThemePreset.self, forKey: .themePreset)) ?? .porcelain
+        self.themePreset = (try? container.decodeIfPresent(ThemePreset.self, forKey: .themePreset)) ?? .studio
         self.appearanceMode = (try? container.decodeIfPresent(AppearanceMode.self, forKey: .appearanceMode)) ?? .system
         self.codeFontScale = (try? container.decodeIfPresent(CodeFontScale.self, forKey: .codeFontScale)) ?? .standard
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? true
