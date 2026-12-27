@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct WorkspaceDrawerView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
     @State private var activeCwd: String = ""
     @State private var lastBoundDeviceId: String = ""
@@ -45,11 +45,11 @@ struct WorkspaceDrawerView: View {
         .onAppear {
             syncCwdForCurrentDevice(forceReset: activeCwd.isEmpty)
         }
-        .onChange(of: device?.deviceId ?? "") { _, newId in
+        .ocOnChange(of: device?.deviceId ?? "") { newId in
             guard newId != lastBoundDeviceId else { return }
             syncCwdForCurrentDevice(forceReset: true)
         }
-        .onChange(of: candidateDirsKey) { _, _ in
+        .ocOnChange(of: candidateDirsKey) { _ in
             if activeCwd.isEmpty || (!candidateDirs.isEmpty && !candidateDirs.contains(activeCwd)) {
                 syncCwdForCurrentDevice(forceReset: false)
             }

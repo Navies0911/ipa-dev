@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct WorkspaceFilesTab: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let deviceId: String
     let rootPath: String
 
@@ -48,7 +48,7 @@ struct WorkspaceFilesTab: View {
     var body: some View {
         VStack(spacing: 0) {
             if rootPath.isEmpty {
-                ContentUnavailableView("未选择工作目录", systemImage: "folder", description: Text("请在上方选择设备的工作目录"))
+                OCContentUnavailableView("未选择工作目录", systemImage: "folder", description: Text("请在上方选择设备的工作目录"))
             } else {
                 searchAndBreadcrumbBar
                 Rectangle().fill(theme.divider).frame(height: OCMetrics.hairline)
@@ -222,7 +222,7 @@ struct WorkspaceFilesTab: View {
                         }
                         .background(theme.bgCanvas)
                     } else {
-                        ContentUnavailableView("二进制文件", systemImage: "doc.zipper", description: Text("暂不支持直接预览此类型文件"))
+                        OCContentUnavailableView("二进制文件", systemImage: "doc.zipper", description: Text("暂不支持直接预览此类型文件"))
                     }
                 } else {
                     ScrollView([.vertical, .horizontal]) {
@@ -251,11 +251,11 @@ struct WorkspaceFilesTab: View {
             .navigationTitle(payload.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .ocTopBarLeading) {
                     Button("关闭") { previewPayload = nil }
                 }
                 if !payload.preview.isBinary && !content.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .ocTopBarTrailing) {
                         HStack(spacing: 12) {
                             Button {
                                 UIPasteboard.general.string = content

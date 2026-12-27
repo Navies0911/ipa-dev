@@ -44,11 +44,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           else
-            VER="1.6.0-dev.${GITHUB_RUN_NUMBER}"
+            VER="1.6.1-dev.${GITHUB_RUN_NUMBER}"
           fi
           SHORT_VER="$(echo "${VER}" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
           if [[ -z "${SHORT_VER}" ]]; then
-            SHORT_VER="1.6.0"
+            SHORT_VER="1.6.1"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"
@@ -176,12 +176,14 @@ jobs:
           MIN_OS="$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "${APP_PATH}/Info.plist")"
           EXEC_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_PATH}/Info.plist")"
           echo "BundleID=${BUNDLE_ID} | MinimumOSVersion=${MIN_OS} | Executable=${EXEC_NAME}"
-          test "${MIN_OS}" = "17.0"
+          test "${MIN_OS}" = "16.5"
 
-          # Verify arm64 binary slice
+          # Verify arm64 binary slice and Mach-O minos load command
           lipo -info "${APP_PATH}/${EXEC_NAME}"
           lipo -archs "${APP_PATH}/${EXEC_NAME}" | grep -qw "arm64"
           file "${APP_PATH}/${EXEC_NAME}"
+          vtool -show-build "${APP_PATH}/${EXEC_NAME}"
+          vtool -show-build "${APP_PATH}/${EXEC_NAME}" | grep -Eq "minos[[:space:]]+16\.5(\.0)?$"
 
           # Verify AppIcon & asset catalog compiled
           test -f "${APP_PATH}/Assets.car"

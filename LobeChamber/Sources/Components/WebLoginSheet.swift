@@ -81,9 +81,9 @@ struct WebLoginSheet: View {
                     )
                     .ignoresSafeArea(edges: .bottom)
                 } else {
-                    ContentUnavailableView(
+                    OCContentUnavailableView(
                         "服务器地址无效",
-                        systemImage: "network.slash",
+                        systemImage: OCSymbols.networkSlash,
                         description: Text("请先输入有效的服务器地址。")
                     )
                 }

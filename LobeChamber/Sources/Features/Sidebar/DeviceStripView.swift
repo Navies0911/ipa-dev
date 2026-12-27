@@ -3,7 +3,7 @@ import SwiftUI
 /// Elevated compact Local Devices dock card positioned cleanly above the `状态 | 项目` tabs
 /// and history list — matching Lotus Studio Web's elevated device hierarchy.
 struct DeviceStripView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
 
     @State private var expandedOverride: Bool? = nil

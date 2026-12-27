@@ -51,7 +51,7 @@ struct DiffViewer: View {
             GeometryReader { proxy in
                 Color.clear
                     .onAppear { viewportWidth = proxy.size.width }
-                    .onChange(of: proxy.size.width) { _, width in viewportWidth = width }
+                    .ocOnChange(of: proxy.size.width) { width in viewportWidth = width }
             }
         }
         .onDisappear {

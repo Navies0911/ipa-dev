@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SessionRowView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let topic: TopicItem
     let showProjectPill: Bool
     var onRequestRename: ((TopicItem) -> Void)? = nil
@@ -261,7 +261,7 @@ struct SessionRowView: View {
 }
 
 private struct SessionElapsedLabel: View {
-    let clock: StatusClock
+    @ObservedObject var clock: StatusClock
     let startDate: Date
     let color: Color
 

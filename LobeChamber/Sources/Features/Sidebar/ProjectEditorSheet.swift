@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ProjectEditorSheet: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let project: ProjectItem?
 
     @Environment(\.dismiss) private var dismiss

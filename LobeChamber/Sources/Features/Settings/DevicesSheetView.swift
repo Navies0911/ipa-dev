@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct DevicesSheetView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     var showDoneButton: Bool = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
@@ -14,7 +14,7 @@ struct DevicesSheetView: View {
         List {
             Section("设备列表") {
                 if appState.devices.isEmpty {
-                    ContentUnavailableView(
+                    OCContentUnavailableView(
                         "暂无已注册设备",
                         systemImage: "desktopcomputer",
                         description: Text("在电脑上运行 LobeHub Desktop 或 @lobehub/cli 后将自动出现在这里")
@@ -83,7 +83,7 @@ struct DevicesSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if showDoneButton {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .ocTopBarTrailing) {
                         Button("完成") { dismiss() }
                     }
                 }

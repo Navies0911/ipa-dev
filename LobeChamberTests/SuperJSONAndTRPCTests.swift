@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import LobeChamber
 
@@ -383,5 +384,33 @@ final class SuperJSONAndTRPCTests: XCTestCase {
             autoEnabled: false
         )
         XCTAssertEqual(manualResolved, ["web-search", "Alpha-Tools"])
+    }
+
+    @MainActor
+    func testIOS165CompatibilityObservableObjectsAndSymbols() {
+        var clockChanges = 0
+        let clock = StatusClock()
+        let clockSub = clock.objectWillChange.sink { _ in clockChanges += 1 }
+        clock.fastTick &+= 1
+        clock.slowTick &+= 1
+        XCTAssertEqual(clockChanges, 2)
+        clockSub.cancel()
+
+        var dictationChanges = 0
+        let dictation = SpeechDictationController()
+        let dictationSub = dictation.objectWillChange.sink { _ in dictationChanges += 1 }
+        dictation.isRecording = true
+        dictation.errorMessage = "test"
+        XCTAssertEqual(dictationChanges, 2)
+        dictationSub.cancel()
+
+        let keyboard = KeyboardObserver()
+        XCTAssertFalse(keyboard.isVisible)
+        XCTAssertEqual(keyboard.height, 0)
+
+        XCTAssertFalse(OCSymbols.networkSlash.isEmpty)
+        XCTAssertFalse(OCSymbols.photoError.isEmpty)
+        XCTAssertNotNil(OCMotion.popup(reduceMotion: false))
+        XCTAssertNotNil(OCMotion.layout(reduceMotion: false))
     }
 }

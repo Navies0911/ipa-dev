@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ToolsHubSheet: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
 
@@ -42,7 +42,7 @@ struct ToolsHubSheet: View {
 
                 Section {
                     if filteredConnectors.isEmpty {
-                        ContentUnavailableView(
+                        OCContentUnavailableView(
                             appState.connectors.isEmpty ? "暂无 MCP 连接器" : "无匹配结果",
                             systemImage: "puzzlepiece.extension",
                             description: Text("在 LobeHub 服务端配置的 MCP 连接器会自动同步到这里")
@@ -68,7 +68,7 @@ struct ToolsHubSheet: View {
             .navigationTitle("工具中心")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .ocTopBarLeading) {
                     Button {
                         Task { await appState.refreshConnectors() }
                     } label: {

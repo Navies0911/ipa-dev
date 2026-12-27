@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SignInView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
 
     @State private var authMode: AuthMode = .signIn
@@ -67,7 +67,7 @@ struct SignInView: View {
             verifyServerTask?.cancel()
             verifyServerTask = nil
         }
-        .onChange(of: focusedField) { oldField, newField in
+        .ocOnChange(of: focusedField) { oldField, newField in
             if oldField == .server && newField != .server {
                 let trimmed = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty && trimmed != lastVerifiedURL && !isCheckingServer {
@@ -106,7 +106,7 @@ struct SignInView: View {
 
     private var modeSwitcher: some View {
         SegmentedPill(options: AuthMode.allCases, selection: $authMode) { $0.title }
-            .onChange(of: authMode) { _, _ in
+            .ocOnChange(of: authMode) { _ in
                 errorMessage = nil
                 password = ""
                 confirmPassword = ""
@@ -171,7 +171,7 @@ struct SignInView: View {
                     focusedField = .email
                     startVerifyServer()
                 }
-                .onChange(of: serverURLInput) { _, newValue in
+                .ocOnChange(of: serverURLInput) { newValue in
                     if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != lastVerifiedURL {
                         serverReachable = nil
                     }

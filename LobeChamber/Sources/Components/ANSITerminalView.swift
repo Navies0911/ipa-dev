@@ -82,22 +82,16 @@ struct ANSITerminalView: View {
                             }
                         }
                 )
-                .gesture(
-                    MagnifyGesture()
-                        .updating($pinchDelta) { value, state, _ in
-                            state = value.magnification
-                        }
-                        .onEnded { value in
-                            let next = fontSize * zoomScale * value.magnification
-                            zoomScale = min(20, max(10, next)) / max(1, fontSize)
-                        }
-                )
-                .onChange(of: text.utf8.count) { _, _ in
+                .ocMagnifyGesture(updating: $pinchDelta) { magnification in
+                    let next = fontSize * zoomScale * magnification
+                    zoomScale = min(20, max(10, next)) / max(1, fontSize)
+                }
+                .ocOnChange(of: text.utf8.count) { _ in
                     if autoFollow {
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                 }
-                .onChange(of: autoFollow) { _, shouldFollow in
+                .ocOnChange(of: autoFollow) { shouldFollow in
                     if shouldFollow {
                         scrollToBottom(proxy: proxy, animated: !reduceMotion)
                     }

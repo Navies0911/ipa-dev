@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SearchSheetView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
 
@@ -46,7 +46,7 @@ struct SearchSheetView: View {
             }
             .background(theme.bgCanvas.ignoresSafeArea())
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索对话标题与消息内容")
-            .onChange(of: query) { _, newValue in
+            .ocOnChange(of: query) { newValue in
                 scheduleSearch(newValue)
             }
             .onDisappear {
@@ -103,7 +103,7 @@ struct SearchSheetView: View {
                     }
                     .listRowBackground(Color.clear)
                 } else if !hasVisibleHits {
-                    ContentUnavailableView.search(text: trimmed)
+                    OCSearchUnavailableView(text: trimmed)
                         .listRowBackground(Color.clear)
                 }
             }

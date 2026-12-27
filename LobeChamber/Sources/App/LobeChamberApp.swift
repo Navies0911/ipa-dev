@@ -24,7 +24,7 @@ final class AppNotificationDelegate: NSObject, UNUserNotificationCenterDelegate,
 
 @main
 struct LobeChamberApp: App {
-    @State private var appState = AppState()
+    @StateObject private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
     private let notificationDelegate = AppNotificationDelegate()
 
@@ -45,7 +45,7 @@ struct LobeChamberApp: App {
                     }
                     await appState.bootstrap()
                 }
-                .onChange(of: scenePhase) { _, newPhase in
+                .ocOnChange(of: scenePhase) { newPhase in
                     appState.handleScenePhaseChange(newPhase)
                 }
                 .onOpenURL { url in
@@ -64,7 +64,7 @@ struct LobeChamberApp: App {
 }
 
 private struct ThemeRootContainer: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -76,7 +76,7 @@ private struct ThemeRootContainer: View {
 }
 
 private struct RootContentView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
 
     var body: some View {

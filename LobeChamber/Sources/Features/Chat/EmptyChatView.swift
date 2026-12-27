@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct EmptyChatView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
 
     private struct StarterPrompt: Identifiable {

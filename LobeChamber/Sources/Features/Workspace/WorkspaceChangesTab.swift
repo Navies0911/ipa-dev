@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct WorkspaceChangesTab: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let deviceId: String
     let cwd: String
 
@@ -24,7 +24,7 @@ struct WorkspaceChangesTab: View {
     var body: some View {
         Group {
             if cwd.isEmpty {
-                ContentUnavailableView("未选择工作目录", systemImage: "folder.badge.questionmark", description: Text("请在上方选择或配置设备的工作目录"))
+                OCContentUnavailableView("未选择工作目录", systemImage: "folder.badge.questionmark", description: Text("请在上方选择或配置设备的工作目录"))
             } else if isLoading && status == nil {
                 VStack(spacing: 8) {
                     ProgressView().tint(theme.accentPrimary)

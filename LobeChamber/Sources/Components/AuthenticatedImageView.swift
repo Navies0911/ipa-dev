@@ -126,7 +126,7 @@ struct AuthenticatedImageView: View {
 
     private func failureTile(shape: RoundedRectangle) -> some View {
         HStack(spacing: OCSpacing.sm) {
-            Image(systemName: "photo.badge.exclamationmark")
+            Image(systemName: OCSymbols.photoError)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(theme.textMuted)
 
@@ -366,19 +366,13 @@ struct ImageLightboxSheet: View {
                         x: activeScale > 1.01 ? offset.width + dragOffset.width : 0,
                         y: activeScale > 1.01 ? offset.height + dragOffset.height : 0
                     )
-                    .gesture(
-                        MagnifyGesture()
-                            .updating($pinchScale) { value, state, _ in
-                                state = value.magnification
-                            }
-                            .onEnded { value in
-                                scale = min(5.0, max(1.0, scale * value.magnification))
-                                if scale <= 1.01 {
-                                    scale = 1.0
-                                    offset = .zero
-                                }
-                            }
-                    )
+                    .ocMagnifyGesture(updating: $pinchScale) { magnification in
+                        scale = min(5.0, max(1.0, scale * magnification))
+                        if scale <= 1.01 {
+                            scale = 1.0
+                            offset = .zero
+                        }
+                    }
                     .simultaneousGesture(
                         DragGesture()
                             .updating($dragOffset) { value, state, _ in
@@ -476,7 +470,7 @@ struct RemoteImageLightboxSheet: View {
                         Color.black.ignoresSafeArea()
                         if didFail {
                             VStack(spacing: OCSpacing.md) {
-                                Image(systemName: "photo.badge.exclamationmark")
+                                Image(systemName: OCSymbols.photoError)
                                     .font(.system(size: 32))
                                     .foregroundStyle(.white.opacity(0.65))
                                 Text("无法加载图片")

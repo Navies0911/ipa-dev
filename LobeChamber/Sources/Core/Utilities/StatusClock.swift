@@ -1,14 +1,12 @@
+import Combine
 import Foundation
-import Observation
 
 @MainActor
-@Observable
-final class StatusClock {
-    var fastTick: Int = 0
-    var slowTick: Int = 0
-    var isPaused: Bool = false
+final class StatusClock: ObservableObject {
+    @Published var fastTick: Int = 0
+    @Published var slowTick: Int = 0
+    @Published var isPaused: Bool = false
 
-    @ObservationIgnored
     nonisolated(unsafe) private var timerTask: Task<Void, Never>?
 
     init() {}

@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContextSheetView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
 
@@ -151,7 +151,7 @@ struct ContextSheetView: View {
     private var memoriesList: some View {
         List {
             if memories.isEmpty && !isLoading {
-                ContentUnavailableView("暂无长期记忆", systemImage: "brain", description: Text("随着对话积累，助手会自动记录偏好与上下文"))
+                OCContentUnavailableView("暂无长期记忆", systemImage: "brain", description: Text("随着对话积累，助手会自动记录偏好与上下文"))
                     .listRowBackground(Color.clear)
             } else {
                 ForEach(groupedMemories(), id: \.kind) { group in

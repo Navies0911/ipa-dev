@@ -34,7 +34,7 @@ struct MessageTurnRow: View, Equatable {
 }
 
 struct MessageTurnView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let turn: NormalizedTurn
     let isHighlighted: Bool
     var onRequestDelete: ((NormalizedTurn) -> Void)? = nil
@@ -569,7 +569,7 @@ struct MessageTurnView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 12.5))
-                .contentTransition(.symbolEffect(.replace))
+                .ocSymbolReplaceTransition()
                 .foregroundStyle(copiedFeedback && icon == "checkmark" ? theme.statusCompleted : theme.textMuted)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())

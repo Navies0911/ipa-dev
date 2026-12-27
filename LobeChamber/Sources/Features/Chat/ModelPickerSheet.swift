@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ModelPickerSheet: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
     @State private var searchText: String = ""
@@ -104,7 +104,7 @@ struct ModelPickerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .ocTopBarTrailing) {
                     Button {
                         Task { await appState.refreshModels() }
                     } label: {
@@ -139,7 +139,7 @@ struct ModelPickerSheet: View {
 
     private var errorOrEmptyState: some View {
         VStack(spacing: 16) {
-            ContentUnavailableView {
+            OCContentUnavailableView {
                 Label(
                     appState.modelsError != nil ? "无法加载模型列表" : "暂无可用模型",
                     systemImage: appState.modelsError != nil ? "exclamationmark.triangle" : "cpu"
@@ -221,7 +221,7 @@ struct ModelPickerSheet: View {
             }
 
             if sections.isEmpty {
-                ContentUnavailableView.search(text: searchText)
+                OCSearchUnavailableView(text: searchText)
                     .listRowBackground(Color.clear)
             } else {
                 ForEach(sections) { section in

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct CapabilityLimitsSheet: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appTheme) private var theme
 

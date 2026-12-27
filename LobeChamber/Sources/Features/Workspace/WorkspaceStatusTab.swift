@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct WorkspaceStatusTab: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let device: DeviceItem
     let cwd: String
 

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct DiagnosticsSheetView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
     @State private var logText: String = ""
 
@@ -19,7 +19,7 @@ struct DiagnosticsSheetView: View {
         .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .ocTopBarTrailing) {
                 Button {
                     UIPasteboard.general.string = logText
                     appState.hapticSuccessNonce &+= 1

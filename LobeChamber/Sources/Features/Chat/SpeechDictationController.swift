@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import Observation
+import Combine
 import Speech
 
 private final class SpeechOnceFlag: @unchecked Sendable {
@@ -84,28 +84,27 @@ private func installSpeechAudioTap(
 }
 
 @MainActor
-@Observable
-final class SpeechDictationController {
-    var isRecording: Bool = false
-    var isTranscribing: Bool = false
-    var detectedLanguage: String? = nil
-    var errorMessage: String?
+final class SpeechDictationController: ObservableObject {
+    @Published var isRecording: Bool = false
+    @Published var isTranscribing: Bool = false
+    @Published var detectedLanguage: String? = nil
+    @Published var errorMessage: String?
 
-    @ObservationIgnored private var audioEngine: AVAudioEngine?
-    @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
-    @ObservationIgnored private var fileWriter: SafeAudioFileWriter?
-    @ObservationIgnored private var baseText: String = ""
-    @ObservationIgnored private var sessionGeneration: UInt64 = 0
-    @ObservationIgnored private var transcribeTask: Task<Void, Never>?
-    @ObservationIgnored private var recordingFileURL: URL?
-    @ObservationIgnored private var recordingStartedAt: Date?
-    @ObservationIgnored private var latestLiveTranscript: String = ""
-    @ObservationIgnored private var latestLiveConfidence: Float = 0
-    @ObservationIgnored private var primaryLocaleId: String = "zh-CN"
-    @ObservationIgnored private var speechAuthorized: Bool = false
-    @ObservationIgnored private var activeTranscribeAudio: (@Sendable (Data, String) async throws -> (text: String, language: String?))?
-    @ObservationIgnored private var activeOnTranscript: (@MainActor (String) -> Void)?
+    private var audioEngine: AVAudioEngine?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var fileWriter: SafeAudioFileWriter?
+    private var baseText: String = ""
+    private var sessionGeneration: UInt64 = 0
+    private var transcribeTask: Task<Void, Never>?
+    private var recordingFileURL: URL?
+    private var recordingStartedAt: Date?
+    private var latestLiveTranscript: String = ""
+    private var latestLiveConfidence: Float = 0
+    private var primaryLocaleId: String = "zh-CN"
+    private var speechAuthorized: Bool = false
+    private var activeTranscribeAudio: (@Sendable (Data, String) async throws -> (text: String, language: String?))?
+    private var activeOnTranscript: (@MainActor (String) -> Void)?
 
     nonisolated static func preferredRecognitionLocales(
         preferredLanguages: [String] = Locale.preferredLanguages,
@@ -356,7 +355,16 @@ final class SpeechDictationController {
     }
 
     private func requestPermissions() async -> (micGranted: Bool, speechAuthorized: Bool) {
-        let micGranted = await AVAudioApplication.requestRecordPermission()
+        let micGranted: Bool
+        if #available(iOS 17.0, *) {
+            micGranted = await AVAudioApplication.requestRecordPermission()
+        } else {
+            micGranted = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
         guard micGranted else { return (false, false) }
         let speechStatus = await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
             SFSpeechRecognizer.requestAuthorization { status in

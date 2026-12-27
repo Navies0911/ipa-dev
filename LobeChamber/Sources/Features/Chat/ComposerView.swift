@@ -4,11 +4,11 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct ComposerView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     var keyboardHeight: CGFloat = 0
     @Environment(\.appTheme) private var theme
 
-    @State private var dictation = SpeechDictationController()
+    @StateObject private var dictation = SpeechDictationController()
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isPhotoPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
@@ -123,7 +123,7 @@ struct ComposerView: View {
             maxSelectionCount: 6,
             matching: .images
         )
-        .onChange(of: selectedPhotoItems) { _, items in
+        .ocOnChange(of: selectedPhotoItems) { items in
             guard !items.isEmpty else { return }
             Task { await handlePickedPhotos(items) }
         }
@@ -145,17 +145,17 @@ struct ComposerView: View {
             }
             .ignoresSafeArea()
         }
-        .onChange(of: appState.activeModel?.id) { _, _ in
+        .ocOnChange(of: appState.activeModel?.id) { _ in
             previewEffort = nil
             if appState.activeModel?.isDirectFlagship != true {
                 appState.isReasoningSliderPresented = false
             }
         }
-        .onChange(of: appState.activeTopicId) { _, _ in
+        .ocOnChange(of: appState.activeTopicId) { _ in
             previewEffort = nil
             appState.isReasoningSliderPresented = false
         }
-        .onChange(of: shouldShowSlashPopover) { _, showing in
+        .ocOnChange(of: shouldShowSlashPopover) { showing in
             if showing {
                 appState.isReasoningSliderPresented = false
             }
@@ -607,7 +607,7 @@ struct ComposerView: View {
             let isStopOnly = isRunning && !showSteerSend
             Image(systemName: showSteerSend ? "arrow.up" : (isRunning ? "stop.fill" : "arrow.up"))
                 .font(.system(size: isStopOnly ? 12 : 14.5, weight: .bold))
-                .contentTransition(.symbolEffect(.replace))
+                .ocSymbolReplaceTransition()
                 .foregroundStyle(isEnabled ? (isStopOnly ? Color.white : modelAccent.foreground) : theme.textMuted)
                 .frame(width: 34, height: 34)
                 .background {

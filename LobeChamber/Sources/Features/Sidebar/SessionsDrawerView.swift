@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SessionsDrawerView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.appTheme) private var theme
     @Environment(\.horizontalSizeClass) private var sizeClass
 

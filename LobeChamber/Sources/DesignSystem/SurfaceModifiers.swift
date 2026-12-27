@@ -147,8 +147,8 @@ private struct OCSurfaceRaisedModifier: ViewModifier {
             )
             .animation(.easeInOut(duration: 0.34), value: accent?.key)
             .onAppear { syncPulse() }
-            .onChange(of: isGlowingActive) { _, _ in syncPulse() }
-            .onChange(of: reduceMotion) { _, _ in syncPulse() }
+            .ocOnChange(of: isGlowingActive) { _ in syncPulse() }
+            .ocOnChange(of: reduceMotion) { _ in syncPulse() }
     }
 
     private func syncPulse() {

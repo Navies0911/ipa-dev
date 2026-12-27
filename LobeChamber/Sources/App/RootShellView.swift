@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct RootShellView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.appTheme) private var theme
     @State private var dragOffset: CGFloat = 0
@@ -134,22 +134,22 @@ struct RootShellView: View {
                 loader: { try await fileService.downloadAuthenticatedData(urlString: $0) }
             )
         }
-        .onChange(of: appState.isLeftDrawerOpen || appState.isRightDrawerOpen) { _, open in
+        .ocOnChange(of: appState.isLeftDrawerOpen || appState.isRightDrawerOpen) { open in
             if open {
                 appState.isReasoningSliderPresented = false
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: appState.hapticSendNonce) { _, _ in appState.settings.hapticsEnabled }
-        .sensoryFeedback(.success, trigger: appState.hapticSuccessNonce) { _, _ in appState.settings.hapticsEnabled }
-        .sensoryFeedback(.error, trigger: appState.hapticErrorNonce) { _, _ in appState.settings.hapticsEnabled }
-        .sensoryFeedback(.selection, trigger: appState.hapticSelectionNonce) { _, _ in appState.settings.hapticsEnabled }
-        .sensoryFeedback(.impact(flexibility: .soft), trigger: appState.hapticCompleteNonce) { _, _ in appState.settings.hapticsEnabled }
+        .ocSensoryFeedback(.impactLight, trigger: appState.hapticSendNonce) { appState.settings.hapticsEnabled }
+        .ocSensoryFeedback(.success, trigger: appState.hapticSuccessNonce) { appState.settings.hapticsEnabled }
+        .ocSensoryFeedback(.error, trigger: appState.hapticErrorNonce) { appState.settings.hapticsEnabled }
+        .ocSensoryFeedback(.selection, trigger: appState.hapticSelectionNonce) { appState.settings.hapticsEnabled }
+        .ocSensoryFeedback(.impactSoft, trigger: appState.hapticCompleteNonce) { appState.settings.hapticsEnabled }
     }
 
     // MARK: - Regular (iPad / Landscape) 3-Column Adaptive Layout
     private var regularLayout: some View {
-        NavigationSplitView {
+        let splitView = NavigationSplitView {
             SessionsDrawerView(appState: appState)
                 .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
                 .toolbar(.hidden, for: .navigationBar)
@@ -157,11 +157,32 @@ struct RootShellView: View {
             ChatScreenView(appState: appState, isRegularLayout: true)
                 .toolbar(.hidden, for: .navigationBar)
         }
-        .inspector(isPresented: $appState.isRightDrawerOpen) {
-            WorkspaceDrawerView(appState: appState)
-                .inspectorColumnWidth(min: 320, ideal: 380, max: 460)
-        }
         .navigationSplitViewStyle(.balanced)
+
+        return Group {
+            if #available(iOS 17.0, *) {
+                splitView
+                    .inspector(isPresented: $appState.isRightDrawerOpen) {
+                        WorkspaceDrawerView(appState: appState)
+                            .inspectorColumnWidth(min: 320, ideal: 380, max: 460)
+                    }
+            } else {
+                HStack(spacing: 0) {
+                    splitView
+                    if appState.isRightDrawerOpen {
+                        Rectangle()
+                            .fill(theme.divider)
+                            .frame(width: OCMetrics.hairline)
+                            .ignoresSafeArea()
+                        WorkspaceDrawerView(appState: appState)
+                            .frame(width: 360)
+                            .background(theme.bgSidebar.ignoresSafeArea())
+                            .transition(.move(edge: .trailing))
+                    }
+                }
+                .animation(OCMotion.layout, value: appState.isRightDrawerOpen)
+            }
+        }
         .background(theme.bgCanvas.ignoresSafeArea())
     }
 

@@ -132,13 +132,13 @@ struct ReasoningEffortSlider: View {
                     .contentTransition(.opacity)
                     .animation(.easeOut(duration: 0.16), value: displayEffort)
             }
-            .onChange(of: selection) { _, _ in
+            .ocOnChange(of: selection) { _ in
                 if !isDragging {
                     dragFraction = nil
                     hoveredIndex = nil
                 }
             }
-            .onChange(of: levels) { _, newLevels in
+            .ocOnChange(of: levels) { newLevels in
                 if !isDragging {
                     dragFraction = nil
                     hoveredIndex = nil
@@ -149,7 +149,7 @@ struct ReasoningEffortSlider: View {
             .onAppear {
                 updatePeakPulse()
             }
-            .onChange(of: isPeak) { _, _ in
+            .ocOnChange(of: isPeak) { _ in
                 updatePeakPulse()
             }
             .onDisappear {
@@ -192,7 +192,7 @@ struct ReasoningEffortSlider: View {
                 Image(systemName: isPeak ? "sparkles" : (displayEffort == .none ? "bolt.fill" : "brain"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(isNeutral ? theme.textSecondary : accent.primary)
-                    .contentTransition(.symbolEffect(.replace))
+                    .ocSymbolReplaceTransition()
             }
 
             Text("思考深度")
@@ -341,7 +341,7 @@ struct ReasoningEffortSlider: View {
                 .frame(width: thumbRadius * 2, height: thumbRadius * 2)
                 .scaleEffect(isDragging && !reduceMotion ? 1.14 : 1.0)
                 .position(x: thumbX, y: geo.size.height / 2)
-                .animation(.spring(duration: 0.22, bounce: 0.25), value: isDragging)
+                .animation(.ocSpring(duration: 0.22, bounce: 0.25), value: isDragging)
                 .zIndex(2)
 
                 // Floating value bubble while scrubbing (GPT/Claude tactile feedback)
@@ -374,9 +374,9 @@ struct ReasoningEffortSlider: View {
                 }
             }
             .contentShape(Rectangle())
-            .animation(.spring(duration: 0.18, bounce: 0.2), value: isDragging)
+            .animation(.ocSpring(duration: 0.18, bounce: 0.2), value: isDragging)
             .animation(
-                isDragging ? nil : .spring(duration: 0.28, bounce: 0.22),
+                isDragging ? nil : .ocSpring(duration: 0.28, bounce: 0.22),
                 value: effectiveFraction
             )
             .highPriorityGesture(
@@ -410,7 +410,7 @@ struct ReasoningEffortSlider: View {
                         let safeIdx = min(levels.count - 1, max(0, Int((clamped * denominator).rounded())))
                         let chosen = levels[safeIdx]
 
-                        withAnimation(.spring(duration: 0.28, bounce: 0.22)) {
+                        withAnimation(.ocSpring(duration: 0.28, bounce: 0.22)) {
                             isDragging = false
                             dragFraction = nil
                             hoveredIndex = nil
@@ -435,7 +435,7 @@ struct ReasoningEffortSlider: View {
                     let x = thumbRadius + usableWidth * (CGFloat(idx) / denominator)
                     let isSelected = idx == displayIndex
                     Button {
-                        withAnimation(.spring(duration: 0.26, bounce: 0.2)) {
+                        withAnimation(.ocSpring(duration: 0.26, bounce: 0.2)) {
                             dragFraction = nil
                             hoveredIndex = nil
                         }

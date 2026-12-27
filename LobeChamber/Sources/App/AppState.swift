@@ -1,5 +1,5 @@
+import Combine
 import Foundation
-import Observation
 import SwiftUI
 import UserNotifications
 
@@ -61,21 +61,20 @@ struct ModelRef: Equatable, Hashable, Sendable {
 }
 
 @MainActor
-@Observable
-final class AppState {
+final class AppState: ObservableObject {
     // MARK: - Auth & Lifecycle
-    var authPhase: AuthPhase = .checking
-    var currentServerURL: String = ""
-    var isOffline: Bool = false
-    var hasCachedSession: Bool = false
-    var isSceneActive: Bool = true
-    var isRefreshing: Bool = false
-    var isLoadingModels: Bool = false
-    var modelsError: String?
-    var isLoadingMessages: Bool = false
-    var messagesError: String?
-    var messagesErrorByTopic: [String: String] = [:]
-    var lastSyncError: String?
+    @Published var authPhase: AuthPhase = .checking
+    @Published var currentServerURL: String = ""
+    @Published var isOffline: Bool = false
+    @Published var hasCachedSession: Bool = false
+    @Published var isSceneActive: Bool = true
+    @Published var isRefreshing: Bool = false
+    @Published var isLoadingModels: Bool = false
+    @Published var modelsError: String?
+    @Published var isLoadingMessages: Bool = false
+    @Published var messagesError: String?
+    @Published var messagesErrorByTopic: [String: String] = [:]
+    @Published var lastSyncError: String?
 
     var authPhaseKey: String {
         switch authPhase {
@@ -90,7 +89,7 @@ final class AppState {
         if case .signedIn(let user) = authPhase { return user }
         return cachedUser
     }
-    private var cachedUser: AuthUser?
+    @Published private var cachedUser: AuthUser?
 
     // MARK: - Services
     let sessionStore: SessionStore
@@ -103,73 +102,73 @@ final class AppState {
     let clock: StatusClock
 
     // MARK: - Domain State
-    var serverConfig: ServerConfig = ServerConfig()
-    var userState: UserState = UserState()
-    var settings: AppSettings
-    var models: [ModelItem] = []
-    var defaultProviderId: String = ""
-    var agents: [AgentItem] = []
-    var activeAgentId: String = ""
-    var topics: [TopicItem] = []
-    var projects: [ProjectItem] = []
-    var projectTopicsMap: [String: [String]] = [:]
-    var workingDirsByProject: [String: [ProjectWorkingDirectory]] = [:]
-    var devices: [DeviceItem] = []
-    var deviceRunningCounts: [String: Int] = [:]
-    var connectors: [ConnectorItem] = []
-    var activeTopicId: String?
-    var messagesByTopic: [String: [ChatMessage]] = [:]
-    var rootBranchIndexByTopic: [String: Int] = [:]
-    var pendingBranchParentIds: [String: String] = [:]
-    var liveRuns: [String: LiveRunState] = [:]
-    var pendingInterventions: [String: [PendingIntervention]] = [:]
-    var selectedDeviceId: String?
-    var selectedProjectId: String?
-    var selectedWorkingDirPath: String?
+    @Published var serverConfig: ServerConfig = ServerConfig()
+    @Published var userState: UserState = UserState()
+    @Published var settings: AppSettings
+    @Published var models: [ModelItem] = []
+    @Published var defaultProviderId: String = ""
+    @Published var agents: [AgentItem] = []
+    @Published var activeAgentId: String = ""
+    @Published var topics: [TopicItem] = []
+    @Published var projects: [ProjectItem] = []
+    @Published var projectTopicsMap: [String: [String]] = [:]
+    @Published var workingDirsByProject: [String: [ProjectWorkingDirectory]] = [:]
+    @Published var devices: [DeviceItem] = []
+    @Published var deviceRunningCounts: [String: Int] = [:]
+    @Published var connectors: [ConnectorItem] = []
+    @Published var activeTopicId: String?
+    @Published var messagesByTopic: [String: [ChatMessage]] = [:]
+    @Published var rootBranchIndexByTopic: [String: Int] = [:]
+    @Published var pendingBranchParentIds: [String: String] = [:]
+    @Published var liveRuns: [String: LiveRunState] = [:]
+    @Published var pendingInterventions: [String: [PendingIntervention]] = [:]
+    @Published var selectedDeviceId: String?
+    @Published var selectedProjectId: String?
+    @Published var selectedWorkingDirPath: String?
 
     // MARK: - Composer & Navigation State
-    var composerText: String = ""
-    var pendingAttachments: [PendingAttachment] = []
-    var oneShotToolHints: [String] = []
-    var editingMessage: EditingMessageState?
-    var editingMessageId: String?
-    var editingText: String = ""
-    var isSavingEdit: Bool = false
-    var editError: String?
-    var isVisualModeEnabled: Bool = false
-    var highlightedMessageId: String?
-    var scrollToBottomNonce: Int = 0
-    var activeDraftKey: String?
-    var namingTopicIds: Set<String> = []
-    var loadingPreviewFileIds: Set<String> = []
+    @Published var composerText: String = ""
+    @Published var pendingAttachments: [PendingAttachment] = []
+    @Published var oneShotToolHints: [String] = []
+    @Published var editingMessage: EditingMessageState?
+    @Published var editingMessageId: String?
+    @Published var editingText: String = ""
+    @Published var isSavingEdit: Bool = false
+    @Published var editError: String?
+    @Published var isVisualModeEnabled: Bool = false
+    @Published var highlightedMessageId: String?
+    @Published var scrollToBottomNonce: Int = 0
+    @Published var activeDraftKey: String?
+    @Published var namingTopicIds: Set<String> = []
+    @Published var loadingPreviewFileIds: Set<String> = []
 
     // MARK: - Shell Navigation & Sheets
-    var groupMode: SidebarGroupMode
-    var isLeftDrawerOpen: Bool = false
-    var isRightDrawerOpen: Bool = false
-    var activeWorkspaceTab: WorkspaceTab = .status
-    var isSearchPresented: Bool = false
-    var isSettingsPresented: Bool = false
-    var isToolsHubPresented: Bool = false
-    var isContextSheetPresented: Bool = false
-    var isContextUsagePresented: Bool = false
-    var isCapabilitySheetPresented: Bool = false
-    var isModelPickerPresented: Bool = false
-    var isReasoningSliderPresented: Bool = false
-    @ObservationIgnored var isSuppressingEdgeSwipe: Bool = false
-    var isDevicesSheetPresented: Bool = false
-    var isDiagnosticsSheetPresented: Bool = false
-    var editingProject: ProjectItem?
-    var isNewProjectSheetPresented: Bool = false
-    var expandedWidget: ExpandedWidgetPayload?
-    var previewFile: PreviewFilePayload?
-    var previewImage: PreviewImagePayload?
-    var toast: AppToast?
-    var hapticSendNonce: Int = 0
-    var hapticSuccessNonce: Int = 0
-    var hapticErrorNonce: Int = 0
-    var hapticSelectionNonce: Int = 0
-    var hapticCompleteNonce: Int = 0
+    @Published var groupMode: SidebarGroupMode
+    @Published var isLeftDrawerOpen: Bool = false
+    @Published var isRightDrawerOpen: Bool = false
+    @Published var activeWorkspaceTab: WorkspaceTab = .status
+    @Published var isSearchPresented: Bool = false
+    @Published var isSettingsPresented: Bool = false
+    @Published var isToolsHubPresented: Bool = false
+    @Published var isContextSheetPresented: Bool = false
+    @Published var isContextUsagePresented: Bool = false
+    @Published var isCapabilitySheetPresented: Bool = false
+    @Published var isModelPickerPresented: Bool = false
+    @Published var isReasoningSliderPresented: Bool = false
+    var isSuppressingEdgeSwipe: Bool = false
+    @Published var isDevicesSheetPresented: Bool = false
+    @Published var isDiagnosticsSheetPresented: Bool = false
+    @Published var editingProject: ProjectItem?
+    @Published var isNewProjectSheetPresented: Bool = false
+    @Published var expandedWidget: ExpandedWidgetPayload?
+    @Published var previewFile: PreviewFilePayload?
+    @Published var previewImage: PreviewImagePayload?
+    @Published var toast: AppToast?
+    @Published var hapticSendNonce: Int = 0
+    @Published var hapticSuccessNonce: Int = 0
+    @Published var hapticErrorNonce: Int = 0
+    @Published var hapticSelectionNonce: Int = 0
+    @Published var hapticCompleteNonce: Int = 0
 
     // MARK: - Internal Run Pool & Guards
     var streamClients: [String: GatewayStreamClient] = [:]
@@ -178,20 +177,20 @@ final class AppState {
     var cancelledDraftKeys: Set<String> = []
     var titleVersions: [String: Int] = [:]
     var protectedTitleUntil: [String: (title: String, until: Date)] = [:]
-    var selectedModelOverrideByTopic: [String: ModelRef] = [:]
-    @ObservationIgnored var confirmedTopicModels: [String: ModelRef] = [:]
-    @ObservationIgnored var confirmedAgentModels: [String: ModelRef] = [:]
-    @ObservationIgnored var confirmedModelEfforts: [String: ReasoningEffort] = [:]
-    @ObservationIgnored var protectedTopicModelUntil: [String: (ref: ModelRef, until: Date)] = [:]
-    @ObservationIgnored var modelSyncTask: Task<Void, Never>?
-    @ObservationIgnored var modelSyncVersion: Int = 0
-    @ObservationIgnored var uploadTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored var streamGenerations: [String: UInt64] = [:]
-    @ObservationIgnored var nextStreamGeneration: UInt64 = 0
-    @ObservationIgnored var settledOperationIds: Set<String> = []
-    @ObservationIgnored var lastSyncNeededAt: [String: Date] = [:]
-    @ObservationIgnored var messagesLoadSeq: [String: UInt64] = [:]
-    @ObservationIgnored var completionTasks: [String: Task<Void, Never>] = [:]
+    @Published var selectedModelOverrideByTopic: [String: ModelRef] = [:]
+    var confirmedTopicModels: [String: ModelRef] = [:]
+    var confirmedAgentModels: [String: ModelRef] = [:]
+    var confirmedModelEfforts: [String: ReasoningEffort] = [:]
+    var protectedTopicModelUntil: [String: (ref: ModelRef, until: Date)] = [:]
+    var modelSyncTask: Task<Void, Never>?
+    var modelSyncVersion: Int = 0
+    var uploadTasks: [UUID: Task<Void, Never>] = [:]
+    var streamGenerations: [String: UInt64] = [:]
+    var nextStreamGeneration: UInt64 = 0
+    var settledOperationIds: Set<String> = []
+    var lastSyncNeededAt: [String: Date] = [:]
+    var messagesLoadSeq: [String: UInt64] = [:]
+    var completionTasks: [String: Task<Void, Never>] = [:]
     private static let lastSignedInUserIdKey = "io.github.navies0911.lobechamber.lastUserId.v1"
 
     struct PendingStreamChunk {
@@ -207,21 +206,21 @@ final class AppState {
         let turns: [NormalizedTurn]
     }
 
-    var messagesRevisionByTopic: [String: Int] = [:]
-    @ObservationIgnored private var normalizedTurnsCache: NormalizedTurnsCacheEntry?
-    @ObservationIgnored var pendingStreamText: [String: PendingStreamChunk] = [:]
-    @ObservationIgnored var pendingStreamReasoning: [String: PendingStreamChunk] = [:]
-    @ObservationIgnored var streamFlushTasks: [String: Task<Void, Never>] = [:]
+    @Published var messagesRevisionByTopic: [String: Int] = [:]
+    private var normalizedTurnsCache: NormalizedTurnsCacheEntry?
+    var pendingStreamText: [String: PendingStreamChunk] = [:]
+    var pendingStreamReasoning: [String: PendingStreamChunk] = [:]
+    var streamFlushTasks: [String: Task<Void, Never>] = [:]
     private var messageLRUOrder: [String] = []
     private let maxCachedTopics = 50
     private var devicePollTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
     private var foregroundRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var lastForegroundRefreshAt: Date = .distantPast
-    @ObservationIgnored private var isRefreshingTopics: Bool = false
+    private var lastForegroundRefreshAt: Date = .distantPast
+    private var isRefreshingTopics: Bool = false
     private var toastDismissTask: Task<Void, Never>?
     private var isUnauthorizedHalted: Bool = false
-    var isConnectionWarmed: Bool = false
+    @Published var isConnectionWarmed: Bool = false
 
     // MARK: - Init
     init() {

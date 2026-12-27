@@ -68,7 +68,7 @@ struct ToolActivityView: View {
             .onAppear {
                 wasStreaming = isStreaming
             }
-            .onChange(of: isStreaming) { _, nowStreaming in
+            .ocOnChange(of: isStreaming) { nowStreaming in
                 if wasStreaming && !nowStreaming && !userToggledReasoning {
                     withAnimation(OCMotion.layout(reduceMotion: reduceMotion)) {
                         reasoningExpanded = false

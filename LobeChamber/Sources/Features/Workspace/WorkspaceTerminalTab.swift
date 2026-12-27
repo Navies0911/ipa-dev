@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct WorkspaceTerminalTab: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let deviceId: String
     let isOnline: Bool
     let cwd: String
@@ -36,12 +36,12 @@ struct WorkspaceTerminalTab: View {
                 commandInputRow
             }
         }
-        .onChange(of: deviceId) { _, newId in
+        .ocOnChange(of: deviceId) { newId in
             if let existing = session, existing.deviceId != newId {
                 Task { await closeSession(remoteClose: true) }
             }
         }
-        .onChange(of: shouldPoll) { _, active in
+        .ocOnChange(of: shouldPoll) { active in
             updatePolling(active: active)
             updateIdleTimer()
         }

@@ -78,7 +78,7 @@ struct StatusIndicator: View {
 }
 
 private struct OCClockSpinnerGlyph: View {
-    let clock: StatusClock
+    @ObservedObject var clock: StatusClock
     let size: CGFloat
     let color: Color
 
@@ -240,7 +240,7 @@ struct OCPulseModifier: ViewModifier {
         content
             .opacity(active && !reduceMotion && isDimmed ? 0.48 : 1.0)
             .onAppear { startIfNeeded() }
-            .onChange(of: active) { _, _ in startIfNeeded() }
+            .ocOnChange(of: active) { _ in startIfNeeded() }
     }
 
     private func startIfNeeded() {

@@ -13,7 +13,7 @@ private struct ChatScrollRequest: Equatable {
 }
 
 struct ChatScreenView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let isRegularLayout: Bool
 
     @Environment(\.appTheme) private var theme
@@ -31,7 +31,7 @@ struct ChatScreenView: View {
     @State private var renameDraft: String = ""
     @State private var isDeleteConfirmPresented: Bool = false
     @State private var pendingDeleteTurn: NormalizedTurn?
-    @State private var keyboard = KeyboardObserver()
+    @StateObject private var keyboard = KeyboardObserver()
 
     private let topSentinelID = "chat-top-sentinel"
     private let bottomSentinelID = "chat-bottom-sentinel"
@@ -119,7 +119,7 @@ struct ChatScreenView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .background(theme.bgCanvas.ignoresSafeArea())
-        .onChange(of: keyboard.isVisible) { wasVisible, isVisible in
+        .ocOnChange(of: keyboard.isVisible) { wasVisible, isVisible in
             if !wasVisible && isVisible && isPinnedToBottom {
                 appState.scrollToBottomNonce &+= 1
             }
@@ -381,7 +381,7 @@ struct ChatScreenView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if chatEmpty, let tid = appState.activeTopicId, let err = activeMessagesError {
                         VStack(spacing: 14) {
-                            ContentUnavailableView {
+                            OCContentUnavailableView {
                                 Label("加载消息失败", systemImage: "exclamationmark.triangle")
                             } description: {
                                 Text(SignInErrorFormatter.describe(message: err))
@@ -474,27 +474,27 @@ struct ChatScreenView: View {
                             }
                         }
                         .scrollDismissesKeyboard(.immediately)
-                        .onChange(of: appState.scrollToBottomNonce) { _, _ in
+                        .ocOnChange(of: appState.scrollToBottomNonce) { _ in
                             scrollToBottom(proxy: proxy, animated: false)
                         }
-                        .onChange(of: appState.activeTopicId) { _, _ in
+                        .ocOnChange(of: appState.activeTopicId) { _ in
                             isNavigatorOpen = false
                             navigatorScrollTask?.cancel()
                             lastScrolledHighlightId = nil
                         }
-                        .onChange(of: displayTurns.count) { _, _ in
+                        .ocOnChange(of: displayTurns.count) { _ in
                             if isPinnedToBottom {
                                 scrollToBottom(proxy: proxy, animated: true)
                             }
                         }
-                        .onChange(of: appState.highlightedMessageId) { _, targetId in
+                        .ocOnChange(of: appState.highlightedMessageId) { targetId in
                             if let targetId, targetId != lastScrolledHighlightId {
                                 scrollToTurn(id: targetId, proxy: proxy, updateHighlight: false)
                             } else if targetId == nil {
                                 lastScrolledHighlightId = nil
                             }
                         }
-                        .onChange(of: pendingScrollRequest) { _, req in
+                        .ocOnChange(of: pendingScrollRequest) { req in
                             guard let req else { return }
                             pendingScrollRequest = nil
                             switch req.target {
@@ -711,7 +711,7 @@ struct ChatScreenView: View {
 
 /// Isolates streaming text/reasoning/clock reads so `ChatScreenView.body` stays cold during 4 Hz ticks.
 private struct LiveRunSlotView: View {
-    @Bindable var appState: AppState
+    @ObservedObject var appState: AppState
     let suppressedTurn: NormalizedTurn?
     let onStreamProgress: () -> Void
     @Environment(\.appTheme) private var theme
@@ -756,7 +756,7 @@ private struct LiveRunSlotView: View {
             let progressKey = "\(run.runKey)|\(run.streamingText.count)|\(run.streamingReasoning.count)|\(tools.count)|\(suppressedTurn?.content.count ?? 0)|\(run.status.rawValue)|\(run.isSettling)"
             liveRunContent(run, mergedTools: tools)
                 .id("live-run-\(run.runKey)")
-                .onChange(of: progressKey) { _, _ in
+                .ocOnChange(of: progressKey) { _ in
                     onStreamProgress()
                 }
         }
@@ -946,7 +946,7 @@ private struct LiveRunSlotView: View {
 }
 
 private struct LiveToolActivityClockView: View {
-    let clock: StatusClock
+    @ObservedObject var clock: StatusClock
     let reasoning: String?
     let tools: [ToolExecution]
     let isStreaming: Bool
@@ -965,7 +965,7 @@ private struct LiveToolActivityClockView: View {
 }
 
 private struct LiveElapsedStatusText: View {
-    let clock: StatusClock
+    @ObservedObject var clock: StatusClock
     let startedAt: Date
     let isConnecting: Bool
     @Environment(\.appTheme) private var theme

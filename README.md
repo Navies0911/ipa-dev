@@ -8,7 +8,7 @@
 
 ## Features / 核心特性
 
-- **Native SwiftUI & iOS 17.0+ Ergonomics / 原生流畅体验**：Pure SwiftUI (`@Observable`), 120Hz scrolling, interactive keyboard dismissal, haptics, Dynamic Type, and `QuickLook` file previews. Supports iOS 17, 18, and 26 (with adaptive Liquid Glass on iOS 26+ for transient floating chrome).
+- **Native SwiftUI & iOS 16.5+ Ergonomics / 原生流畅体验**：Pure SwiftUI (`ObservableObject`), 120Hz scrolling, interactive keyboard dismissal, haptics, Dynamic Type, and `QuickLook` file previews. Supports iOS 16.5 through iOS 17, 18, and 26+ (with adaptive Liquid Glass on iOS 26+ for transient floating chrome).
 - **Compact 3-Surface Shell / 三面紧凑布局**：
   - **Left Drawer / 左侧抽屉**：Online/offline device strip, `Status | Project` grouping toggle, clean single-occurrence status groups (**Attention · Running · Completed · Failed · Pinned · Recent** — no duplicate running banner!), immediate prompt-based topic naming, and project management.
   - **Center Chat / 主对话流**：56pt header with context-usage ring, flat editorial Markdown + GFM tables + Vitesse syntax highlighting, collapsible reasoning traces, *"muted verb, bright argument"* tool cards, offline-bundled **KaTeX & Mermaid** + sandboxed HTML/SVG artifact previews, voice dictation, prompt polish, and smart stick-to-bottom streaming.
@@ -33,7 +33,7 @@
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design and protocol notes.
 
-- **Minimum iOS:** `17.0` (single app target, no extensions in v1 to stay compatible with free Apple ID 10-App-ID limits and TrollStore `17.0`).
+- **Minimum iOS:** `16.5` (single app target, no extensions in v1 to stay compatible with free Apple ID 10-App-ID limits and TrollStore `16.5 – 16.6.1 & 17.0`).
 - **Project Generator:** `XcodeGen` (`project.yml`)
 - **SwiftPM Dependencies (only 2):**
   - `swiftlang/swift-markdown` `0.9.0`
@@ -49,10 +49,10 @@ Download the latest `LobeChamber-<version>-unsigned.ipa` from **GitHub Releases*
 
 | Tool | Supported iOS | Notes |
 | --- | --- | --- |
-| **TrollStore** | iOS 17.0 *(exact)* | Permanent install, no renewal needed. Share `.ipa` directly to TrollStore. |
-| **SideStore / AltStore** | iOS 17 – 26+ | Works with a free Apple ID (7-day auto-refresh over Wi-Fi; single-target bundle uses only 1 App ID). |
-| **Sideloadly** | iOS 17 – 26+ | Connect iPhone via USB/Wi-Fi on Windows/macOS, drop `.ipa`, sign with your Apple ID. |
-| **ESign / Feather** | iOS 17 – 26+ | Import `.ipa` and sign with your personal/developer certificate. |
+| **TrollStore** | iOS 16.5 – 16.6.1 & 17.0 | Permanent install, no renewal needed. Share `.ipa` directly to TrollStore. |
+| **SideStore / AltStore** | iOS 16.5 – 26+ | Works with a free Apple ID (7-day auto-refresh over Wi-Fi; single-target bundle uses only 1 App ID). |
+| **Sideloadly** | iOS 16.5 – 26+ | Connect iPhone via USB/Wi-Fi on Windows/macOS, drop `.ipa`, sign with your Apple ID. |
+| **ESign / Feather** | iOS 16.5 – 26+ | Import `.ipa` and sign with your personal/developer certificate. |
 
 On first launch, enter your self-hosted LobeHub URL (e.g. `https://your-lobehub.example.com`) and sign in with your account email and password (or use the built-in web login fallback).
 

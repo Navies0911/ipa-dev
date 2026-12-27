@@ -151,13 +151,13 @@ struct SandboxedWebCard: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .onChange(of: code) { _, _ in
+        .ocOnChange(of: code) { _ in
             renderError = nil
             pendingPrompt = nil
             hasHorizontalOverflow = false
             measuredHeight = WebCardHeightCache.shared.get(heightCacheKey)
         }
-        .onChange(of: widthBucket) { _, _ in
+        .ocOnChange(of: widthBucket) { _ in
             measuredHeight = WebCardHeightCache.shared.get(heightCacheKey)
         }
         .onDisappear {

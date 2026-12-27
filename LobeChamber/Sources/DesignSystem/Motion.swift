@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 
 enum OCMotion {
-    static let popup = Animation.spring(duration: 0.24, bounce: 0.08)
-    static let layout = Animation.spring(duration: 0.20, bounce: 0.0)
+    static let popup = Animation.ocSpring(duration: 0.24, bounce: 0.08)
+    static let layout = Animation.ocSpring(duration: 0.20, bounce: 0.0)
 
     static func popup(reduceMotion: Bool) -> Animation? {
         reduceMotion ? .easeOut(duration: 0.12) : popup

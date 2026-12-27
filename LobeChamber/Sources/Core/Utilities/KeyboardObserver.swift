@@ -1,4 +1,4 @@
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 
@@ -7,14 +7,13 @@ import UIKit
 /// keeps the composer cleanly above English, Pinyin candidate, emoji, and iOS 26 Liquid Glass keyboards
 /// without overlap or stale safe-area insets.
 @MainActor
-@Observable
-final class KeyboardObserver {
+final class KeyboardObserver: ObservableObject {
     /// Extra bottom inset (in points) required beyond the hardware bottom safe area.
-    private(set) var height: CGFloat = 0
+    @Published private(set) var height: CGFloat = 0
 
     var isVisible: Bool { height > 1 }
 
-    @ObservationIgnored private let tokenBag = NotificationTokenBag()
+    private let tokenBag = NotificationTokenBag()
 
     init() {
         let center = NotificationCenter.default
